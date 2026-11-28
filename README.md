@@ -16,6 +16,8 @@ Download the archive for your operating system from [Releases](https://github.co
 
 Run the included `openwalkthrough-server` binary or build the Docker image with Compose. Generate a private access token, give the server a persistent data directory, and put HTTPS in front of it for phone access. The [self-hosting guide](server/README.md) has the commands, token-file permissions, volume layout and API contract.
 
+You can also host the web viewer, file API and MCP endpoint in your own Cloudflare account. The [Workers deployment guide](cloudflare/README.md) covers local testing, a private R2 bucket, and connecting the released apps to one HTTPS address.
+
 On iPhone, open a saved visit and choose the assets to send. On a desktop or Android device, open your server's viewer and pair it with its token. Select the shared scan to see the same uploaded bytes. Capture data stays on the originating device until you choose files for upload. Repeating an interrupted iPhone upload reuses its scan ID.
 
 ## MCP
