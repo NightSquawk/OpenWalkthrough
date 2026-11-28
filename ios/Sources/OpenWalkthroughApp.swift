@@ -1,0 +1,619 @@
+import RealityKit
+import SwiftUI
+
+@main
+struct OpenWalkthroughApp: App {
+    init() {
+        if ProcessInfo.processInfo.arguments.contains("--report-capture-optics") {
+            CaptureOptics.writeCapabilityReport()
+        }
+    }
+
+    private let accent = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? UIColor(red: 0.41, green: 0.88, blue: 0.78, alpha: 1)
+            : UIColor(red: 0.03, green: 0.38, blue: 0.32, alpha: 1)
+    })
+
+    var body: some SwiftUI.Scene {
+        WindowGroup { ScanLibrary().tint(accent) }
+    }
+}
+
+private struct ScanLibrary: View {
+    private enum Page { case properties, inspections, tours, settings }
+    private enum SetupSheet: Int, Identifiable {
+        case startArea, resumeArea
+        var id: Int { rawValue }
+    }
+    @StateObject private var scanner = ScanController()
+    @State private var page = Page.properties
+    @State private var propertyPath: [UUID] = []
+    @State private var setupSheet: SetupSheet?
+    private enum AfterSetup { case start, resume, end }
+    @State private var afterSetup: AfterSetup?
+    @State private var editingLiveArea = false
+    @State private var showingSessionDetails = false
+    @State private var handledRebuildRequest = false
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        TabView(selection: $page) {
+            NavigationStack(path: $propertyPath) {
+                PropertyLibraryView(scans: scanner.scans) { propertyPath.append($0) }
+                    .navigationDestination(for: UUID.self) { id in
+                        if let scan = scanner.scans.first(where: { $0.id == id }) {
+                            VisitWorkspace(scan: scan, scans: scanner.scans, processing: scanner.photoProcessing)
+                        }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            PropertyScanAction(scanner: scanner, processing: scanner.photoProcessing) { beginSetup() }
+                        }
+                    }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) { captureStatusBar }
+            .tabItem { Label("Properties", systemImage: "building.2") }.tag(Page.properties)
+            NavigationStack { InspectionsTab(scans: scanner.scans) }
+                .safeAreaInset(edge: .bottom, spacing: 0) { captureStatusBar }
+                .tabItem { Label("Inspections", systemImage: "checklist") }.tag(Page.inspections)
+            NavigationStack { ToursTab(scans: scanner.scans) }
+                .safeAreaInset(edge: .bottom, spacing: 0) { captureStatusBar }
+                .tabItem { Label("Tours", systemImage: "figure.walk") }.tag(Page.tours)
+            NavigationStack {
+                ScanSettingsView(preferences: scanner.preferences, diagnostics: { diagnosticLogs }) {
+                    Section {
+                        Picker("Scan lens", selection: Binding(get: { scanner.captureLens }, set: scanner.setCaptureLens)) {
+                            ForEach(scanner.captureLensChoices) { lens in
+                                Text(lens.title).tag(lens)
+                            }
+                        }
+                    } header: {
+                        Text("Scan camera")
+                    } footer: {
+                        Text("Choose a LiDAR-compatible lens before scanning. Additional lenses are available for saved visits under Photos & Notes → Reference photos.")
+                    }
+                }
+            }
+                .safeAreaInset(edge: .bottom, spacing: 0) { captureStatusBar }
+                .tabItem { Label("Settings", systemImage: "gearshape") }.tag(Page.settings)
+        }
+        .sheet(item: $setupSheet, onDismiss: {
+            let action = afterSetup
+            afterSetup = nil
+            guard scenePhase == .active else { return }
+            switch action {
+            case .start: Task { await scanner.start() }
+            case .resume: Task { await scanner.resumeWalkthrough() }
+            case .end: scanner.endWalkthrough()
+            case nil: break
+            }
+        }) { sheet in
+            switch sheet {
+            case .startArea:
+                WalkthroughStartView(area: scanner.area, survey: scanner.propertySurvey, preferences: scanner.preferences) { area in
+                    scanner.area = area
+                    afterSetup = .start
+                    setupSheet = nil
+                }
+            case .resumeArea:
+                if let visit = scanner.pausedWalkthrough {
+                    PausedVisitView(visit: visit, area: scanner.area, resume: { area in
+                        scanner.area = area
+                        afterSetup = .resume
+                        setupSheet = nil
+                    }, end: {
+                        afterSetup = .end
+                        setupSheet = nil
+                    })
+                }
+            }
+        }
+        .fullScreenCover(isPresented: Binding(get: { scanner.state == .scanning || scanner.state == .processing }, set: { _ in }), onDismiss: {
+            if scanner.pausedWalkthrough != nil && setupSheet == nil && scenePhase == .active { setupSheet = .resumeArea }
+        }) {
+            NavigationStack {
+                if scanner.state == .scanning { liveCapture }
+                else { ProgressView("Saving your scan…").navigationTitle("Room scan") }
+            }.interactiveDismissDisabled()
+        }
+        .onChange(of: scanner.savedID) { _, id in
+            if let id { page = .properties; propertyPath = [id] }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in scanner.scenePhaseChanged(phase) }
+        .task {
+            // A paired development host can exercise the same rebuild action as the saved scan screen.
+            let args = ProcessInfo.processInfo.arguments
+            guard !handledRebuildRequest, let index = args.firstIndex(of: "--rebuild-photo-model"),
+                  args.indices.contains(index + 1), let id = UUID(uuidString: args[index + 1]),
+                  let scan = scanner.scans.first(where: { $0.id == id }), scan.hasRecording,
+                  scan.triangles > 0, scanner.state == .ready else { return }
+            handledRebuildRequest = true
+            propertyPath = [id]
+            scanner.photoProcessing.start(scan, improveCoverage: true)
+        }
+        .alert("Scan unavailable", isPresented: Binding(
+            get: { scanner.errorMessage != nil }, set: { if !$0 { scanner.errorMessage = nil } }
+        )) {
+            if scanner.offerCameraSettings {
+                Button("Open iPhone Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
+            }
+            Button("OK", role: .cancel) {}
+        } message: { Text(scanner.errorMessage ?? "") }
+    }
+
+    private func beginSetup() {
+        guard scanner.state == .ready, setupSheet == nil else { return }
+        setupSheet = scanner.pausedWalkthrough == nil ? .startArea : .resumeArea
+    }
+
+    private var captureStatusBar: some View {
+        WalkthroughStatusBar(scanner: scanner, processing: scanner.photoProcessing, showStart: page != .properties, setup: beginSetup)
+    }
+
+    private var diagnosticLogs: some View {
+        List {
+            Section {
+                if scanner.logs.isEmpty { Text("No scan logs yet").foregroundStyle(.secondary) }
+                if let issue = scanner.logIssue { Text(issue) }
+                ForEach(scanner.logs) { log in
+                    ShareLink(item: log.url) {
+                        Label(log.date.formatted(date: .abbreviated, time: .standard), systemImage: "square.and.arrow.up")
+                    }
+                }
+            } footer: { Text("Each attempt has a local log, including cancelled scans. Logs contain tracking, room estimates and sampled LiDAR depth in meters.") }
+        }.navigationTitle("Scan diagnostics")
+    }
+
+    private var liveCapture: some View {
+        VStack(spacing: 0) {
+            Picker("Scan preview", selection: Binding(get: { scanner.mode }, set: scanner.setMode)) {
+                ForEach(ScanController.Mode.allCases, id: \.self) { Text($0.previewTitle).tag($0) }
+            }.pickerStyle(.segmented).padding(.horizontal).padding(.vertical, 8)
+            ZStack {
+                CameraPreview(view: scanner.cameraView())
+                    .scaleEffect(scanner.mode == .mesh ? scanner.previewZoom : 1)
+                    .clipped()
+                    .accessibilityHidden(scanner.mode != .mesh)
+                switch scanner.mode {
+                case .mesh:
+                    VStack(alignment: .leading) {
+                        HStack(alignment: .top) {
+                            Menu {
+                                Toggle("Show photo gaps", isOn: Binding(get: { scanner.liveCoverageEnabled }, set: scanner.setLiveCoverageEnabled))
+                                Toggle("Show photo samples", isOn: Binding(get: { scanner.showsPhotoSamples }, set: scanner.setPhotoSamplesVisible))
+                                    .disabled(!scanner.liveCoverageEnabled)
+                            } label: {
+                                Label("Coverage", systemImage: "square.3.layers.3d")
+                                    .font(.subheadline.bold()).padding(9).background(.black.opacity(0.76), in: .capsule)
+                            }
+                            Spacer()
+                            WalkthroughMiniMap(map: scanner.walkthroughMiniMap)
+                        }
+                        Spacer()
+                        Menu {
+                            Picker("View zoom", selection: Binding(get: { scanner.previewZoom }, set: scanner.setPreviewZoom)) {
+                                ForEach([CGFloat(1), 1.5, 2], id: \.self) { zoom in
+                                    Text("\(Double(zoom).formatted())×").tag(zoom)
+                                }
+                            }
+                        } label: {
+                            Label("\(Double(scanner.previewZoom).formatted())× view", systemImage: "plus.magnifyingglass")
+                                .font(.callout.bold()).padding(8).background(.black.opacity(0.75), in: .capsule)
+                        }
+                        .accessibilityHint("Magnifies the preview. Scan photos keep the full camera view.")
+                        if scanner.liveCoverageEnabled {
+                            LiveCoverageLegend(guidance: scanner.gapGuidance, showSamples: scanner.showsPhotoSamples,
+                                               showMesh: scanner.preferences.measuredMeshEnabled)
+                        }
+                        else if scanner.preferences.measuredMeshEnabled { Label("Teal · measured mesh", systemImage: "square.grid.3x3")
+                                .font(.caption.bold()).padding(6).background(.black.opacity(0.7), in: .capsule) }
+                    }.foregroundStyle(.white).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                case .room:
+                    if let plan = scanner.livePlan, plan.features.contains(where: { $0.kind == .wall }) {
+                        RoomShellView(plan: plan)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(.background)
+                    } else {
+                        ContentUnavailableView("Looking for walls", systemImage: "viewfinder", description: Text("Sweep along a wall and its corners to start the room model."))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity).background(.background)
+                    }
+                case .depth:
+                    if let issue = scanner.depthIssue, scanner.depthSample == nil {
+                        ContentUnavailableView("Depth unavailable", systemImage: "scope", description: Text(issue))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity).background(.background)
+                    } else {
+                        DepthInspectionView(sample: scanner.depthSample).background(.black)
+                    }
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .center) {
+                    Button { editingLiveArea = true } label: {
+                        Label(scanner.area.displayName.isEmpty ? "Mark room or floor" : scanner.area.displayName,
+                              systemImage: "mappin.and.ellipse").font(.subheadline.bold()).lineLimit(2)
+                    }.accessibilityHint("Set the room and floor for the next photos")
+                    Spacer()
+                    Button { showingSessionDetails = true } label: {
+                        Label("\(scanner.pairsWritten.formatted())", systemImage: "camera.fill").font(.caption.bold()).monospacedDigit()
+                    }.accessibilityLabel("\(scanner.pairsWritten) photos saved. Show capture details")
+                }
+                if let issue = scanner.recordingIssue { Text(issue).font(.caption).foregroundStyle(.orange) }
+                Text(scanner.instruction).font(.subheadline)
+                if let issue = scanner.flashlightIssue { Text(issue).font(.caption).foregroundStyle(.secondary) }
+                HStack {
+                    Button("Cancel", role: .cancel) { scanner.cancelCapture() }.buttonStyle(.bordered)
+                    Spacer()
+                    Button("Pause", systemImage: "pause.fill") { scanner.pauseWalkthrough() }.buttonStyle(.bordered)
+                        .accessibilityHint("Save this part and stop capture until you resume")
+                    Button("Finish", systemImage: "checkmark") { scanner.finish() }.buttonStyle(.borderedProminent)
+                }
+            }.padding().background(.regularMaterial)
+        }
+        .navigationTitle("Walkthrough").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: scanner.toggleFlashlight) {
+                    Label("Flashlight", systemImage: scanner.flashlightStatus == .on ? "flashlight.on.fill" : "flashlight.off.fill")
+                }
+                .accessibilityLabel("Flashlight")
+                .accessibilityValue(flashlightAccessibilityValue)
+                .disabled(!scanner.flashlightStatus.canToggle)
+            }
+        }
+        .onAppear { scanner.captureVisibilityChanged(true) }
+        .onDisappear { scanner.captureVisibilityChanged(false) }
+        .sheet(isPresented: $showingSessionDetails) {
+            NavigationStack {
+                List {
+                    LabeledContent("Tracking", value: scanner.tracking)
+                    LabeledContent("Scan camera", value: scanner.activeCaptureLens)
+                    LabeledContent("Photo/depth pairs saved", value: scanner.pairsWritten.formatted())
+                    LabeledContent("Measured triangles", value: scanner.triangleCount.formatted())
+                    if let plan = scanner.livePlan {
+                        LabeledContent("Walls", value: plan.features.filter { $0.kind == .wall }.count.formatted())
+                        LabeledContent("Doors, windows and openings", value: plan.features.filter { [.door, .window, .opening].contains($0.kind) }.count.formatted())
+                    }
+                    if let message = flashlightMessage { Text(message) }
+                    if let issue = scanner.logIssue { Text(issue) }
+                }.navigationTitle("Capture details").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingSessionDetails = false } } }
+            }.presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $editingLiveArea) {
+            CaptureAreaForm(area: scanner.area, title: "Mark room or floor", actionTitle: "Apply",
+                            explanation: "Applies from the next photo. To walk to a different building, pause and resume when you arrive.",
+                            fixedStructure: true) { try scanner.markArea($0) }
+        }
+    }
+
+    private var flashlightMessage: String? {
+        if let issue = scanner.flashlightIssue { return issue }
+        switch scanner.flashlightStatus {
+        case .unsupported: return "The scan camera doesn’t support flashlight control."
+        case .unavailable: return "The flashlight is temporarily unavailable."
+        default: return nil
+        }
+    }
+
+    private var flashlightAccessibilityValue: Text {
+        switch scanner.flashlightStatus {
+        case .waiting: Text("Waiting for the camera")
+        case .unsupported: Text("Unsupported")
+        case .unavailable: Text("Temporarily unavailable")
+        case .off: Text("Off")
+        case .turningOn: Text("Turning on")
+        case .on: Text("On")
+        }
+    }
+}
+
+private struct PropertyScanAction: View {
+    @ObservedObject var scanner: ScanController
+    @ObservedObject var processing: PhotoProcessing
+    let start: () -> Void
+
+    var body: some View {
+        Button(action: start) {
+            Label(scanner.pausedWalkthrough == nil ? "Scan" : "Resume", systemImage: scanner.pausedWalkthrough == nil ? "plus" : "play.fill")
+                .labelStyle(.titleAndIcon).font(.subheadline.bold())
+        }
+        .tint(.white)
+        .disabled(!scanner.supported || scanner.state != .ready || (processing.activeID != nil && scanner.pausedWalkthrough == nil))
+    }
+}
+
+private struct WalkthroughStatusBar: View {
+    @ObservedObject var scanner: ScanController
+    @ObservedObject var processing: PhotoProcessing
+    let showStart: Bool
+    let setup: () -> Void
+
+    var body: some View {
+        if scanner.pausedWalkthrough != nil {
+            HStack {
+                Label("Walkthrough paused", systemImage: "pause.circle.fill").font(.subheadline.bold())
+                Spacer()
+                Button("Open", action: setup).buttonStyle(.borderedProminent).disabled(scanner.state != .ready)
+            }.padding(.horizontal).padding(.vertical, 5).background(.regularMaterial)
+        } else if processing.activeID != nil {
+            HStack {
+                ProgressView(value: processing.fraction) { Text(processing.stage).font(.caption) }
+                Button("Pause processing", action: processing.pause)
+            }.padding(.horizontal).padding(.vertical, 5).background(.regularMaterial)
+        } else if showStart {
+            HStack {
+                Spacer()
+                Button("Scan", systemImage: "plus", action: setup).buttonStyle(.borderedProminent)
+                    .disabled(!scanner.supported || scanner.state != .ready)
+            }.padding(.horizontal).padding(.vertical, 5).background(.regularMaterial)
+        }
+    }
+}
+
+private struct CameraPreview: UIViewRepresentable {
+    let view: ARView
+    func makeUIView(context: Context) -> ARView { view }
+    func updateUIView(_ uiView: ARView, context: Context) {}
+}
+
+struct ScanDetail: View {
+    enum Mode: String, CaseIterable { case plan = "Plan", room = "Room", photo = "Photo 3D" }
+    let scan: SavedScan
+    @ObservedObject var processing: PhotoProcessing
+    @State private var mode: Mode
+    @State private var pdfURL: URL?
+    @State private var exportIssue: String?
+    @State private var showFurniture = false
+    @State private var exportingRaw = false
+    @State private var rawExport: ScanArchive?
+    @State private var rawExportIssue: String?
+    @State private var photoReport: PhotoSummary?
+    @State private var edits: PlanEditSnapshot?
+    @State private var measurement: DimensionFeature?
+    @State private var editingPlan = false
+    @State private var showOriginal = false
+    @State private var expandedModel = false
+
+    private var showingEdits: Bool { edits?.hasEdits == true && !showOriginal }
+    private var displayedPlan: FloorPlan? { showingEdits ? edits?.effectivePlan : scan.floorPlan }
+
+    private struct PhotoSummary: Decodable {
+        let texturedTriangles: Int
+        let meshTriangles: Int
+        let pointCount: Int
+        let usableKeyframes: Int
+        let compilerVersion: Int?
+        let texturedAreaFraction: Double?
+        let availableKeyframes: Int?
+        let embeddedTextures: Int?
+    }
+
+    init(scan: SavedScan, processing: PhotoProcessing, preferredPlan: Bool = false) {
+        self.scan = scan
+        self.processing = processing
+        _mode = State(initialValue: preferredPlan && scan.floorPlan != nil ? .plan :
+                        FileManager.default.fileExists(atPath: scan.photoModelURL.path) ? .photo : .room)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if scan.hasRecording { processingStatus }
+                if scan.floorPlan != nil || hasPhotoModel {
+                    savedViewer
+                } else if scan.triangles > 0 {
+                    NavigationLink("View measured geometry") { SavedMeshView(url: scan.meshURL) }
+                }
+                if scan.floorPlan != nil && (mode == .plan || mode == .room) {
+                    if edits?.hasEdits == true {
+                        Picker("Floor plan version", selection: $showOriginal) {
+                            Text("Edited plan").tag(false)
+                            Text("Original scan").tag(true)
+                        }.pickerStyle(.segmented)
+                    }
+                    Button("Edit floor plan", systemImage: "pencil.and.ruler") { editingPlan = true }
+                    if let problem = edits?.problem { Text(problem).font(.caption).foregroundStyle(.secondary) }
+                }
+                if mode == .plan, displayedPlan?.features.contains(where: { $0.kind == .object }) == true {
+                    Toggle("Show furniture and fixtures", isOn: $showFurniture)
+                }
+                if mode == .plan, let plan = displayedPlan { FloorFixtureInventory(plan: plan) }
+                if let issue = scan.issue { Text(issue).font(.callout).foregroundStyle(.secondary) }
+                if scan.hasRecording { recordingSection }
+                NavigationLink { SavedPropertyView(scanDirectory: scan.directory) } label: {
+                    Label("Property details", systemImage: "building.2")
+                }
+                if scan.floorPlan != nil {
+                    NavigationLink { DimensionChecksView(scan: scan, editedPlan: edits?.hasEdits == true ? edits?.effectivePlan : nil) } label: {
+                        Label("Verify floor plan dimensions", systemImage: "ruler")
+                    }
+                }
+                if let pdfURL { ShareLink(item: pdfURL) { Label(showingEdits ? "Export edited floor plan PDF" : "Export floor plan PDF", systemImage: "square.and.arrow.up") } }
+                if let issue = exportIssue {
+                    Text(issue).font(.callout).foregroundStyle(.secondary)
+                    Button("Retry PDF export", action: preparePDF)
+                }
+                if hasPhotoModel { ShareLink(item: scan.photoModelURL) { Label("Export photographic model (GLB)", systemImage: "cube.transparent") } }
+                if FileManager.default.fileExists(atPath: scan.pointCloudURL.path) {
+                    ShareLink(item: scan.pointCloudURL) { Label("Export colored depth points (PLY)", systemImage: "point.3.connected.trianglepath.dotted") }
+                }
+                if scan.hasRecording {
+                    Button { Task { await exportRecording() } } label: {
+                        Label(exportingRaw ? "Preparing recording…" : "Export source recording (ZIP)", systemImage: "archivebox")
+                    }.disabled(exportingRaw)
+                    if let rawExportIssue { Text(rawExportIssue).font(.caption).foregroundStyle(.secondary) }
+                }
+                if FileManager.default.fileExists(atPath: scan.diagnosticsURL.path) {
+                    ShareLink(item: scan.diagnosticsURL) { Label("Export diagnostic log", systemImage: "waveform.path.ecg") }
+                }
+                if FileManager.default.fileExists(atPath: scan.roomDataURL.path) {
+                    ShareLink(item: scan.roomDataURL) { Label("Export RoomPlan data", systemImage: "doc.text") }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding()
+        }.navigationTitle("Room scan").navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            edits = scan.floorPlan.map { PlanEditStore.load(original: $0, directory: scan.directory) }
+            preparePDF()
+            readPhotoReport()
+        }
+        .onChange(of: showFurniture) { _, _ in preparePDF() }
+        .onChange(of: showOriginal) { _, _ in preparePDF() }
+        .onChange(of: processing.revision) { _, _ in
+            readPhotoReport()
+            if hasPhotoModel && scan.floorPlan == nil { mode = .photo }
+        }
+        .sheet(item: $rawExport) { archive in ScanArchiveShare(archive: archive) }
+        .sheet(item: $measurement) { selected in
+            NavigationStack {
+                DimensionChecksView(scan: scan, initialFeatureID: selected.id,
+                                    editedPlan: edits?.hasEdits == true ? edits?.effectivePlan : nil)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { measurement = nil } } }
+            }
+        }
+        .sheet(isPresented: $editingPlan) {
+            if let original = scan.floorPlan {
+                PlanEditor(original: original, directory: scan.directory) { updated in
+                    edits = updated
+                    showOriginal = false
+                    preparePDF()
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $expandedModel) {
+            NavigationStack {
+                modelView(expanded: true)
+                    .navigationTitle(mode.rawValue).navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { expandedModel = false } } }
+            }
+        }
+    }
+
+    private var hasPhotoModel: Bool { FileManager.default.fileExists(atPath: scan.photoModelURL.path) }
+
+    @ViewBuilder private var savedViewer: some View {
+        Picker("Saved view", selection: $mode) {
+            if scan.floorPlan != nil {
+                Text(Mode.plan.rawValue).tag(Mode.plan)
+                Text(Mode.room.rawValue).tag(Mode.room)
+            }
+            if hasPhotoModel { Text(Mode.photo.rawValue).tag(Mode.photo) }
+        }.pickerStyle(.segmented)
+        Group {
+            switch mode {
+            case .plan:
+                if let plan = displayedPlan {
+                    FloorDrawing(plan: plan, showFurniture: showFurniture) { id in
+                        measurement = DimensionFeature.choices(in: scan.floorPlan).first { $0.id == id }
+                    }
+                }
+            case .room, .photo:
+                if !expandedModel { modelView(expanded: false) }
+            }
+        }.frame(maxWidth: .infinity).frame(height: 385).clipShape(.rect(cornerRadius: 12))
+        if mode != .plan {
+            Button("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") { expandedModel = true }
+        }
+    }
+
+    @ViewBuilder private func modelView(expanded: Bool) -> some View {
+        if mode == .photo { PhotoRoomView(url: scan.photoModelURL, raw: scan.rawURL).id(scan.photoModelURL) }
+        else if let plan = displayedPlan { RoomShellView(plan: plan, expanded: expanded) }
+    }
+
+    @ViewBuilder private var processingStatus: some View {
+        if processing.activeID == scan.id {
+            ProgressView(value: processing.fraction) { Text(processing.stage) }
+            Button("Pause processing") { processing.pause() }.font(.callout)
+        } else if scan.canRebuildPhotoMesh {
+            Text("This scan saved colored depth points. You can build Photo 3D from the original recording.")
+                .font(.callout)
+            if let status = processing.savedStatus(scan), status.phase == "failed", let detail = status.detail {
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            Button("Build Photo 3D from saved scan") { processing.start(scan) }.disabled(processing.activeID != nil)
+        } else if !FileManager.default.fileExists(atPath: scan.photoOutput.path) {
+            if let issue = processing.savedStatus(scan)?.detail { Text(issue).font(.callout).foregroundStyle(.secondary) }
+            Button("Process saved recording") { processing.start(scan) }.disabled(processing.activeID != nil)
+        } else {
+            if hasPhotoModel, scan.triangles > 0, (photoReport?.compilerVersion ?? 1) < 4 {
+                Button("Rebuild Photo 3D with more views") { processing.start(scan, improveCoverage: true) }
+                    .disabled(processing.activeID != nil)
+            }
+            if let status = processing.savedStatus(scan) {
+                switch status.phase {
+                case "completed":
+                    Text("Processed on this iPhone in \(Int(status.elapsedSeconds.rounded())) seconds.").font(.caption).foregroundStyle(.secondary)
+                case "failed", "paused":
+                    Text(status.detail ?? status.stage).font(.caption).foregroundStyle(.secondary)
+                default: EmptyView()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var recordingSection: some View {
+        if let report = photoReport {
+            if let frames = report.availableKeyframes, let textures = report.embeddedTextures {
+                Text("\(frames.formatted()) photos recorded · \(textures.formatted()) used to texture the model.")
+                    .font(.callout)
+            }
+            if report.meshTriangles > 0 {
+                if let area = report.texturedAreaFraction, area.isFinite {
+                    Text("Photos cover \(area.formatted(.percent.precision(.fractionLength(1)))) of the measured surface area.")
+                        .font(.callout)
+                }
+                Text("\(report.texturedTriangles.formatted()) of \(report.meshTriangles.formatted()) triangles have photo coverage. Uncovered surfaces appear gray.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text("\(report.pointCount.formatted()) colored depth points from \(report.usableKeyframes) views.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        NavigationLink { PropertyTourView(scan: scan, displayedPlan: displayedPlan) } label: {
+            Label("Open walkthrough tour", systemImage: "figure.walk")
+        }
+        NavigationLink { RecordedPhotosView(raw: scan.rawURL) } label: {
+            Label("Recorded photos (\(scan.recordedFrames ?? 0))", systemImage: "photo.on.rectangle")
+        }
+        let summary = FileManager.default.fileExists(atPath: scan.photoOutput.path)
+            ? scan.photoOutput.appending(path: "summary.json") : scan.directory.appending(path: "LastPhotoAttempt.json")
+        if FileManager.default.fileExists(atPath: summary.path) {
+            ShareLink(item: summary) { Label("Export processing report", systemImage: "doc.text") }
+        }
+        let timeline = PhotoProcessing.statusURL(scan)
+        if processing.activeID != scan.id && FileManager.default.fileExists(atPath: timeline.path) {
+            ShareLink(item: timeline) { Label("Export processing timings", systemImage: "timer") }
+        }
+    }
+
+    private func readPhotoReport() {
+        let file = scan.photoOutput.appending(path: "summary.json")
+        photoReport = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(PhotoSummary.self, from: $0) }
+    }
+
+    private func exportRecording() async {
+        exportingRaw = true
+        rawExportIssue = nil
+        defer { exportingRaw = false }
+        let raw = scan.rawURL
+        do { rawExport = try await Task.detached { try ScanArchive.make(raw: raw) }.value }
+        catch { rawExportIssue = error.localizedDescription }
+    }
+
+    private func preparePDF() {
+        do {
+            if showingEdits, let edits {
+                pdfURL = try scan.editedPDF(plan: edits.effectivePlan, revision: edits.changeToken, showFurniture: showFurniture)
+            } else {
+                pdfURL = try scan.preparePDF(showFurniture: showFurniture)
+            }
+            exportIssue = nil
+        }
+        catch {
+            pdfURL = nil
+            exportIssue = "Couldn’t prepare the floor plan PDF. \(error.localizedDescription)"
+        }
+    }
+}

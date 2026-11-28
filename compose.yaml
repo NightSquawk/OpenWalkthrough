@@ -1,0 +1,21 @@
+services:
+  walkthrough:
+    build: .
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      WALKTHROUGH_TOKEN_FILE: /run/secrets/walkthrough-token
+      WALKTHROUGH_ORIGIN: ${WALKTHROUGH_ORIGIN:-}
+    secrets:
+      - walkthrough-token
+    volumes:
+      - library:/data
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+secrets:
+  walkthrough-token:
+    file: ${WALKTHROUGH_COMPOSE_TOKEN_FILE:?Set WALKTHROUGH_COMPOSE_TOKEN_FILE to an absolute token file path}
+volumes:
+  library:

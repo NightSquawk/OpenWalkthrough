@@ -1,0 +1,17 @@
+**
+!go.mod
+!go.sum
+!server/
+!server/*.go
+!viewer/
+!viewer/package.json
+!viewer/package-lock.json
+!viewer/index.html
+!viewer/src/
+!viewer/src/**
+!viewer/public/
+!viewer/public/**
+!viewer/vite.config.*
+!viewer/licenses/
+!viewer/licenses/**
+!LICENSE

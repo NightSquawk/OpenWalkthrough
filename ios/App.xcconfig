@@ -1,0 +1,17 @@
+PRODUCT_NAME = $(TARGET_NAME)
+PRODUCT_BUNDLE_IDENTIFIER = tech.nightsquawk.LiDARPrototype
+CODE_SIGN_STYLE = Automatic
+CURRENT_PROJECT_VERSION = 18
+MARKETING_VERSION = 0.4.0
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_FILE = Info.plist
+INFOPLIST_KEY_CFBundleDisplayName = OpenWalkthrough
+INFOPLIST_KEY_NSCameraUsageDescription = Record photos and LiDAR depth to build a 3D room and floor plan on this iPhone.
+INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = When you enable site location, save the property's position and estimated accuracy with this scan.
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = Connect to the sharing server or AI photo service you configure on your network.
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait
+TARGETED_DEVICE_FAMILY = 1
+SWIFT_VERSION = 5.0
+ALWAYS_SEARCH_USER_PATHS = NO

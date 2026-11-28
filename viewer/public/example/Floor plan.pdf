@@ -1,0 +1,41 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 420] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 539 >>
+stream
+0.96 0.96 0.93 rg 0 0 500 420 re f
+0.1 0.22 0.18 rg BT /F1 22 Tf 36 367 Td (Living room) Tj ET
+BT /F1 11 Tf 36 348 Td (Example walkthrough - furniture layout) Tj ET
+0.9 0.84 0.74 rg 67 68 360 290 re f
+0.67 0.64 0.55 rg 119 124 230 166 re f
+0.50 0.57 0.46 rg 90 152 60 133 re f
+0.54 0.42 0.32 rg 203 182 57 50 re f 330 97 52 43 re f 331 298 76 23 re f
+0.14 0.24 0.2 RG 5 w 67 68 m 67 358 l 190 358 l S 342 358 m 427 358 l S
+0.38 0.58 0.59 RG 2 w 190 358 m 342 358 l S
+0.22 0.30 0.27 rg BT /F1 10 Tf 67 43 Td (Floor plan   /   metres) Tj ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000311 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+900
+%%EOF

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#163b33" />
+    <title>OpenWalkthrough · Viewer</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23183e35'/%3E%3Cpath stroke='%23c3ecd3' fill='none' stroke-width='2' d='m5 12 11-6 11 6v9l-11 6-11-6z M5 12l11 6 11-6 M16 18v9'/%3E%3C/svg%3E"
+    />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="rail" id="rail">
+        <div class="brand">
+          <span class="brand-mark" data-icon="box"></span
+          ><span>OpenWalkthrough</span
+          ><button
+            class="icon-only close-nav"
+            aria-label="Close navigation"
+            data-icon="close"
+            id="close-nav"
+          ></button>
+        </div>
+        <div class="rail-inner">
+          <div class="rail-heading">Library</div>
+          <button id="local-nav" class="rail-item active">
+            <span data-icon="folder"></span>Local workspace</button
+          ><button id="shared-nav" class="rail-item">
+            <span data-icon="server"></span>Shared library
+          </button>
+          <div class="rail-section">
+            <div class="rail-heading" id="scan-list-label">Walkthroughs</div>
+            <div id="scans"></div>
+          </div>
+        </div>
+        <button class="connection" id="connection">
+          <span class="status-dot"></span
+          ><span id="connection-name">Connect to server</span
+          ><span data-icon="right"></span>
+        </button>
+      </aside>
+      <button class="scrim" aria-label="Close navigation" id="scrim"></button>
+      <main>
+        <header>
+          <div class="trail">
+            <button
+              id="open-nav"
+              class="icon-only"
+              aria-label="Show navigation"
+              data-icon="menu"
+            ></button
+            ><span data-icon="folder"></span
+            ><span id="breadcrumb">Local workspace</span
+            ><span data-icon="right"></span><b>Scan viewer</b>
+          </div>
+          <button class="primary" id="import">
+            <span data-icon="folder-plus"></span>Open files</button
+          ><input id="picker" type="file" multiple hidden />
+        </header>
+        <section class="workspace">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow" id="source">Example walkthrough</div>
+              <h1 id="title">Living room</h1>
+            </div>
+            <button class="secondary" id="share" hidden>
+              <span data-icon="upload"></span>Upload to library
+            </button>
+          </div>
+          <div id="message" role="status" aria-live="polite" hidden></div>
+          <div class="columns">
+            <section
+              class="viewport-shell"
+              id="viewport-shell"
+              aria-label="Preview"
+            >
+              <div class="stage-top">
+                <span id="type-icon" data-icon="box"></span
+                ><strong id="preview-kind">3D model</strong
+                ><button
+                  class="icon-only expand"
+                  aria-label="Expand preview"
+                  title="Expand preview"
+                  data-icon="expand"
+                  id="expand"
+                ></button>
+              </div>
+              <div class="stage" id="stage"></div>
+              <div id="toolbar" class="toolbar"></div>
+              <div class="stage-footer">
+                <span data-icon="mouse"></span><span id="hint"></span>
+              </div>
+            </section>
+            <aside class="assets" aria-label="Walkthrough files">
+              <div class="assets-head">
+                <h2>Files</h2>
+                <span id="file-count"></span>
+              </div>
+              <div id="assets"></div>
+              <div class="details" id="details"></div>
+            </aside>
+          </div>
+        </section>
+      </main>
+    </div>
+    <dialog id="connect">
+      <form id="auth">
+        <div class="dialog-head">
+          <h2>Shared library</h2>
+          <button
+            type="button"
+            class="icon-only"
+            aria-label="Close"
+            id="dismiss"
+            data-icon="close"
+          ></button>
+        </div>
+        <label
+          >Server address<input
+            id="server-url"
+            type="url"
+            required
+            autocomplete="url"
+            placeholder="https://walkthrough.example.org" /></label
+        ><button type="button" class="secondary" id="open-server">
+          <span data-icon="external"></span>Open server
+        </button>
+        <div class="line"></div>
+        <p>Enter the access token for <strong id="server-name"></strong>.</p>
+        <label
+          >Access token<input
+            id="token"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+        /></label>
+        <p class="form-error" id="auth-error" role="alert"></p>
+        <button type="submit" class="primary">Connect to this server</button>
+      </form>
+    </dialog>
+    <dialog id="upload">
+      <form id="upload-form">
+        <div class="dialog-head">
+          <h2>Upload walkthrough</h2>
+          <button
+            type="button"
+            class="icon-only"
+            aria-label="Cancel upload"
+            id="cancel-upload"
+            data-icon="close"
+          ></button>
+        </div>
+        <label
+          >Walkthrough name<input id="upload-title" required maxlength="160"
+        /></label>
+        <p id="upload-summary"></p>
+        <ul id="upload-files"></ul>
+        <p id="upload-result" role="status"></p>
+        <button type="submit" id="submit-upload" class="primary">
+          Upload files
+        </button>
+      </form>
+    </dialog>
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>

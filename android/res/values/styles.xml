@@ -1,0 +1,10 @@
+<resources>
+    <style name="WalkthroughTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#172523</item>
+        <item name="android:navigationBarColor">#172523</item>
+        <item name="android:windowBackground">#F7F8F6</item>
+        <item name="android:colorAccent">#147B6B</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

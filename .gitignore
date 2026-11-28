@@ -15,4 +15,6 @@ xcuserdata/
 *.pem
 /data/
 /artifacts/
-/desktop/assets/
+/desktop/assets/*
+!/desktop/assets/placeholder.txt
+__pycache__/
