@@ -2,6 +2,8 @@
 
 Capture a room with a LiDAR-equipped iPhone running iOS 18 or later. Saved visits include measured geometry, floor plans, photo processing, manual plan corrections, inspections and tours. Capture and review work locally. Sharing and AI photo review each have their own connection in Settings.
 
+Open a saved visit’s **Floor plan** to see which walls would benefit from another pass. A rust-colored stripe identifies a wall where the upper LiDAR surface disagrees with the plan or where a short adjoining wall has little supporting geometry. A diamond pinpoints the shortest segments. **Walls to rescan** lists the wall IDs and how to capture them. The exported floor plan repeats the flags in its drawing and measurement table.
+
 ## Share a saved scan
 
 1. In **Settings → Sharing server**, enter the HTTPS origin and bearer token for your OpenWalkthrough server. **Check connection** reads the library. **Save connection** stores the destination and credential together in the device’s Keychain. HTTP loopback is supported for local development. On a physical iPhone, loopback addresses refer to the iPhone itself.
@@ -31,6 +33,7 @@ The app is written to `Build/Products/Release-iphoneos/OpenWalkthrough.app` unde
 python3 ios/Tests/run-sharing-regression.py
 bash ios/Tests/run-ai-connection-regression.sh
 bash ios/Tests/run-floor-regression.sh
+bash ios/Tests/run-wall-rescan-regression.sh
 bash ios/Tests/run-walkthrough-regression.sh
 bash ios/Tests/run-coverage-regression.sh
 ```

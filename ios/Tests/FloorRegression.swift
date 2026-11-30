@@ -1,5 +1,6 @@
 import Foundation
 import PDFKit
+import SwiftUI
 import UIKit
 
 enum RegressionFailure: Error, CustomStringConvertible {
@@ -92,6 +93,7 @@ struct FloorRegression {
         print("PASS interrupted recording recovery and cancellation")
         _ = try verifyExport(plan, output: temporary.appendingPathComponent("FloorPlan.pdf"))
         print("PASS synthetic floor PDF")
+        try verifyRescanDrawing(in: temporary)
 
         if arguments.count >= 2 {
             let input = URL(fileURLWithPath: arguments[0])
@@ -116,6 +118,53 @@ struct FloorRegression {
             print("PASS first-room legacy decode and floor PDF (\(pages) pages)")
             print("First room footprint: \(footprint), ceiling: \(ceiling)")
         }
+    }
+
+    @MainActor
+    static func verifyRescanDrawing(in directory: URL) throws {
+        func surface(_ kind: FloorPlan.Kind, _ x1: CGFloat, _ x2: CGFloat) -> FloorPlan.Feature {
+            .init(outline: [CGPoint(x: x1, y: 0), CGPoint(x: x2, y: 0)], label: kind.rawValue, kind: kind)
+        }
+        // At this screen size W2 is under two points wide; the offset diamond should remain visible.
+        let plan = FloorPlan(features: [surface(.wall, 0, 10), surface(.door, 3, 7), surface(.wall, 10, 10.06)])
+        let flags: Set<String> = ["W1", "W2", "D1", "missing"]
+        let renderer = ImageRenderer(content: FloorDrawing(plan: plan, rescanWallIDs: flags).frame(width: 400, height: 334))
+        renderer.scale = 1
+        guard let image = renderer.uiImage?.cgImage,
+              let bitmap = CGContext(data: nil, width: 400, height: 334, bitsPerComponent: 8, bytesPerRow: 1600,
+                                     space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+              let pixels = bitmap.data?.assumingMemoryBound(to: UInt8.self) else {
+            throw RegressionFailure.assertion("Could not rasterize the flagged phone-sized plan")
+        }
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: 400, height: 334))
+        func rustPixels(x: Range<Int>, y: Range<Int>) -> Int {
+            var count = 0
+            for row in y {
+                for column in x {
+                    let p = pixels + row * bitmap.bytesPerRow + column * 4
+                    if Int(p[0]) > Int(p[1]) + 45 && Int(p[0]) > Int(p[2]) + 55 { count += 1 }
+                }
+            }
+            return count
+        }
+        let wallRow = (0..<334).max { rustPixels(x: 60..<125, y: $0..<$0 + 1) < rustPixels(x: 60..<125, y: $1..<$1 + 1) }!
+        let band = max(0, wallRow - 3)..<min(334, wallRow + 4)
+        try require(rustPixels(x: 60..<125, y: band) >= 120, "Flagged wall is invisible at phone scale")
+        try require(rustPixels(x: 152..<248, y: band) == 0, "Rescan stroke covered the doorway")
+        try require(rustPixels(x: 351..<362, y: wallRow - 8..<wallRow + 9) >= 12, "Short return lost its rescan diamond")
+
+        let output = directory.appending(path: "rescan.pdf")
+        try writeFloorPDF(plan, to: output, showFurniture: false, rescanWallIDs: flags)
+        let pdf = PDFDocument(url: output)
+        let key = pdf?.page(at: 0)?.string ?? ""
+        let rows = pdf?.page(at: 1)?.string ?? ""
+        try require(key.contains("Rescan W1, W2.") && !key.contains("missing"), "PDF key must list only visible flagged walls")
+        try require(rows.components(separatedBy: "Rescan").count == 3, "Expected two rescan labels in the measurement table")
+        let plain = directory.appending(path: "unflagged.pdf")
+        try writeFloorPDF(plan, to: plain)
+        try require(PDFDocument(url: plain)?.string?.contains("Rescan") == false, "An unflagged plan should retain its normal export")
+        print("PASS phone rescan wall stroke, open doorway, tiny return marker, and searchable PDF flags")
     }
 
     static func verifyGeometry() throws {

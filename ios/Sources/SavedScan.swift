@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import RoomPlan
 
@@ -55,26 +56,38 @@ struct SavedScan: Codable, Identifiable, Sendable {
         return package.appending(path: "raw", directoryHint: .isDirectory)
     }
 
-    @MainActor func preparePDF(showFurniture: Bool) throws -> URL? {
+    @MainActor func preparePDF(showFurniture: Bool, rescanWallIDs: Set<String> = []) throws -> URL? {
         guard let floorPlan else { return nil }
         let floorURL = directory.appending(path: showFurniture ? "Room-layout-furnished-v3.pdf" : "Room-layout-structure-v2.pdf")
-        return try renderPDF(floorPlan, at: floorURL, showFurniture: showFurniture, edited: false)
+        return try renderPDF(floorPlan, at: floorURL, showFurniture: showFurniture, edited: false, rescanWallIDs: rescanWallIDs)
     }
 
-    @MainActor func editedPDF(plan: FloorPlan, revision: String, showFurniture: Bool) throws -> URL {
+    @MainActor func editedPDF(plan: FloorPlan, revision: String, showFurniture: Bool, rescanWallIDs: Set<String> = []) throws -> URL {
         let folder = URL.cachesDirectory.appending(path: "EditedPlans", directoryHint: .isDirectory)
             .appending(path: id.uuidString, directoryHint: .isDirectory)
             .appending(path: revision, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = folder.appending(path: showFurniture ? "Edited-floor-plan-furnished-v3.pdf" : "Edited-floor-plan-v3.pdf")
-        return try renderPDF(plan, at: file, showFurniture: showFurniture, edited: true)
+        return try renderPDF(plan, at: file, showFurniture: showFurniture, edited: true, rescanWallIDs: rescanWallIDs,
+                             revision: revision)
     }
 
-    @MainActor private func renderPDF(_ plan: FloorPlan, at file: URL, showFurniture: Bool, edited: Bool) throws -> URL {
+    @MainActor private func renderPDF(_ plan: FloorPlan, at original: URL, showFurniture: Bool, edited: Bool,
+                                      rescanWallIDs: Set<String>, revision: String = "original") throws -> URL {
+        var file = original
+        if !rescanWallIDs.isEmpty {
+            // A marked PDF is a derivative of this revision. Keep the captured PDF and unmarked exports available.
+            let key = SHA256.hash(data: Data(rescanWallIDs.sorted().joined(separator: ",").utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            let folder = URL.cachesDirectory.appending(path: "WallRescanPlans", directoryHint: .isDirectory)
+                .appending(path: id.uuidString).appending(path: revision).appending(path: key)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            file = folder.appending(path: "Rescan-\(original.lastPathComponent)")
+        }
         if FileManager.default.fileExists(atPath: file.path) { return file }
         let temporary = file.deletingLastPathComponent().appending(path: ".\(UUID().uuidString).pdf")
         defer { try? FileManager.default.removeItem(at: temporary) }
-        try writeFloorPDF(plan, to: temporary, showFurniture: showFurniture, edited: edited)
+        try writeFloorPDF(plan, to: temporary, showFurniture: showFurniture, edited: edited, rescanWallIDs: rescanWallIDs)
         try FileManager.default.moveItem(at: temporary, to: file)
         return file
     }

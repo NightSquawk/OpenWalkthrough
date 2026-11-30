@@ -283,16 +283,20 @@ struct FloorDrawing: View {
     var showFurniture = true
     var showLowConfidenceFurniture = true
     var dimensionOverflowNote = "More dimensions in PDF"
+    var rescanWallIDs: Set<String> = []
 
     var onSelectMeasurement: ((String) -> Void)?
 
     var body: some View {
-        let drawing = PlanDrawing(plan: plan, showFurniture: showFurniture, showLowConfidenceFurniture: showLowConfidenceFurniture)
+        let drawing = PlanDrawing(plan: plan, showFurniture: showFurniture,
+                                  showLowConfidenceFurniture: showLowConfidenceFurniture, rescanWallIDs: rescanWallIDs)
+        let rescan = drawing.rescanReferences
         let canvas = Canvas { context, size in
             drawing.draw(in: context, size: size, dimensionOverflowNote: dimensionOverflowNote)
         }
         .background(.white)
         .accessibilityLabel("Floor plan with \(plan.features.filter { $0.kind != .object }.count) structural features")
+        .accessibilityValue(rescan.isEmpty ? "" : "Walls to rescan: \(rescan.joined(separator: ", "))")
         if let onSelectMeasurement {
             GeometryReader { proxy in
                 canvas.contentShape(Rectangle()).onTapGesture { point in
@@ -412,13 +416,19 @@ struct PlanDrawing {
     let geometry: RoomGeometry
     private let marks: [PlanMark]
     private let measuredFloors: [[CGPoint]]
-    let wallPieces: [[CGPoint]]
+    private let wallPieces: [(id: String, points: [CGPoint])]
+    private let rescanWallIDs: Set<String>
+    fileprivate var rescanReferences: [String] {
+        marks.filter { $0.feature.kind == .wall && rescanWallIDs.contains($0.id) }.map(\.id)
+    }
 
     private static let ink = Color(red: 0.13, green: 0.19, blue: 0.24)
     private static let detail = Color(red: 0.28, green: 0.36, blue: 0.41)
     private static let window = Color(red: 0.05, green: 0.38, blue: 0.58)
+    private static let rescanInk = Color(red: 0.60, green: 0.21, blue: 0.06)
 
-    init(plan: FloorPlan, showFurniture: Bool, showLowConfidenceFurniture: Bool) {
+    init(plan: FloorPlan, showFurniture: Bool, showLowConfidenceFurniture: Bool, rescanWallIDs: Set<String> = []) {
+        self.rescanWallIDs = rescanWallIDs
         geometry = plan.roomGeometry
         measuredFloors = plan.floorPolygons.map(\.outline).filter { $0.count >= 3 && $0.allSatisfy(RoomGeometry.isFinite) }
         var marks = PlanMark.marks(for: plan).filter { mark in
@@ -454,7 +464,7 @@ struct PlanDrawing {
             }
         }
         self.marks = marks
-        wallPieces = walls.flatMap { index -> [[CGPoint]] in
+        wallPieces = walls.flatMap { index -> [(String, [CGPoint])] in
             guard let path = paths[index] else { return [] }
             var pieces: [[CGPoint]] = []
             var start: CGFloat = 0
@@ -463,7 +473,7 @@ struct PlanDrawing {
                 start = max(start, gap.upperBound)
             }
             if start < path.length { pieces.append(path.portion(from: start, to: path.length)) }
-            return pieces
+            return pieces.map { (marks[index].id, $0) }
         }
     }
 
@@ -545,14 +555,24 @@ struct PlanDrawing {
                              style: StrokeStyle(lineWidth: 0.9, dash: low ? [3, 2] : []))
             }
             for piece in wallPieces {
-                layer.stroke(Self.path(piece.map(display)), with: .color(Self.ink),
-                             style: StrokeStyle(lineWidth: 3.3, lineCap: .square, lineJoin: .round))
+                let path = Self.path(piece.points.map(display))
+                if rescanWallIDs.contains(piece.id) {
+                    layer.stroke(path, with: .color(Self.rescanInk), style: StrokeStyle(lineWidth: 4.5, lineJoin: .round))
+                    layer.stroke(path, with: .color(.white), style: StrokeStyle(lineWidth: 1.4, dash: [5, 3]))
+                } else {
+                    layer.stroke(path, with: .color(Self.ink), style: StrokeStyle(lineWidth: 3.3, lineCap: .square, lineJoin: .round))
+                }
             }
             for mark in displayed where mark.feature.kind != .wall && mark.feature.kind != .object {
                 drawSymbol(mark, in: layer)
             }
             guard !compact else { return }
-            let omitted = drawLabels(displayed, in: layer, bounds: planArea, center: CGPoint(x: plot.midX, y: plot.midY))
+            let center = CGPoint(x: plot.midX, y: plot.midY)
+            var badges: [CGRect] = []
+            for mark in displayed where mark.feature.kind == .wall && rescanWallIDs.contains(mark.id) && mark.width * scale < 12 {
+                badges.append(drawRescanDiamond(at: RoomGeometry.midpoint(of: mark.points), center: center, in: layer))
+            }
+            let omitted = drawLabels(displayed, in: layer, bounds: planArea, center: center, reserved: badges)
             if omitted > 0 {
                 let caption = Text(dimensionOverflowNote).font(.system(size: 8)).foregroundStyle(Self.detail)
                 layer.draw(caption, at: CGPoint(x: planArea.maxX - 2, y: planArea.maxY - 1), anchor: .bottomTrailing)
@@ -569,6 +589,21 @@ struct PlanDrawing {
             for point in points.dropFirst() { path.addLine(to: point) }
             if closed { path.closeSubpath() }
         }
+    }
+
+    // Point the diamond at the return from outside the footprint, where it won't cover the measured line.
+    private func drawRescanDiamond(at anchor: CGPoint, center: CGPoint, in context: GraphicsContext) -> CGRect {
+        let dx = anchor.x - center.x, dy = anchor.y - center.y
+        let distance = hypot(dx, dy)
+        let direction = distance > 0 ? CGPoint(x: dx / distance, y: dy / distance) : CGPoint(x: 0, y: -1)
+        let point = Self.shift(anchor, by: direction, times: 10)
+        let rect = CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8)
+        let diamond = Self.path([CGPoint(x: point.x, y: rect.minY), CGPoint(x: rect.maxX, y: point.y),
+                                 CGPoint(x: point.x, y: rect.maxY), CGPoint(x: rect.minX, y: point.y)], closed: true)
+        context.stroke(Self.path([anchor, point]), with: .color(Self.rescanInk), lineWidth: 1)
+        context.fill(diamond, with: .color(.white))
+        context.stroke(diamond, with: .color(Self.rescanInk), lineWidth: 1.6)
+        return rect.insetBy(dx: -1, dy: -1)
     }
 
     private func drawSymbol(_ mark: PlanMark, in context: GraphicsContext) {
@@ -636,7 +671,8 @@ struct PlanDrawing {
         CGPoint(x: point.x + vector.x * distance, y: point.y + vector.y * distance)
     }
 
-    private func drawLabels(_ marks: [PlanMark], in context: GraphicsContext, bounds: CGRect, center: CGPoint) -> Int {
+    private func drawLabels(_ marks: [PlanMark], in context: GraphicsContext, bounds: CGRect, center: CGPoint,
+                            reserved: [CGRect]) -> Int {
         typealias Segment = (a: CGPoint, b: CGPoint)
         let geometry = marks.flatMap { mark -> [Segment] in
             var segments = zip(mark.points, mark.points.dropFirst()).map { (a: $0.0, b: $0.1) }
@@ -650,10 +686,11 @@ struct PlanDrawing {
             }
             return segments
         }
-        var occupied = [CGRect(x: bounds.maxX - 110, y: bounds.maxY - 12, width: 110, height: 12)]
+        var occupied = reserved + [CGRect(x: bounds.maxX - 110, y: bounds.maxY - 12, width: 110, height: 12)]
         var leaders: [Segment] = []
         var omitted = 0
-        let ordered = marks.filter { $0.feature.kind == .wall }
+        let walls = marks.filter { $0.feature.kind == .wall }
+        let ordered = walls.filter { rescanWallIDs.contains($0.id) } + walls.filter { !rescanWallIDs.contains($0.id) }
             + marks.filter { $0.feature.kind != .wall && $0.feature.kind != .object }
             + marks.filter { $0.feature.kind == .object }
         for mark in ordered {
@@ -664,7 +701,8 @@ struct PlanDrawing {
             if isObject { text = mark.feature.displayLabel }
             else if mark.feature.verifiedFixture == .closet { text = "\(mark.id) · Closet · \(FloorPlan.metric(mark.width))" }
             else { text = "\(mark.id) · \(FloorPlan.metric(mark.width))" }
-            let textColor = isObject ? Self.detail : (mark.feature.kind == .window ? Self.window : Self.ink)
+            let isRescanWall = mark.feature.kind == .wall && rescanWallIDs.contains(mark.id)
+            let textColor = isRescanWall ? Self.rescanInk : (isObject ? Self.detail : (mark.feature.kind == .window ? Self.window : Self.ink))
             let resolved = context.resolve(Text(text).font(font).foregroundStyle(textColor))
             let measure = resolved.measure(in: bounds.size)
             let anchor: CGPoint
@@ -745,12 +783,15 @@ func writeFloorPDF(_ plan: FloorPlan, to url: URL) throws {
 }
 
 @MainActor
-func writeFloorPDF(_ plan: FloorPlan, to url: URL, showFurniture: Bool, edited: Bool = false) throws {
+func writeFloorPDF(_ plan: FloorPlan, to url: URL, showFurniture: Bool, edited: Bool = false,
+                   rescanWallIDs: Set<String> = []) throws {
     let bounds = CGRect(x: 0, y: 0, width: 792, height: 612)
     let marks = PlanMark.marks(for: plan).filter { $0.feature.kind != .object }
     let inventory = PlanMark.inventory(for: plan, includeObjects: showFurniture)
     let drawingRect = CGRect(x: 28, y: 73, width: 736, height: 465)
-    let drawing = FloorDrawing(plan: plan, showFurniture: showFurniture, dimensionOverflowNote: "See measurement pages")
+    let flagged = marks.filter { $0.feature.kind == .wall && rescanWallIDs.contains($0.id) }.map(\.id)
+    let drawing = FloorDrawing(plan: plan, showFurniture: showFurniture, dimensionOverflowNote: "See measurement pages",
+                               rescanWallIDs: rescanWallIDs)
         .frame(width: drawingRect.width, height: drawingRect.height)
     let renderer = ImageRenderer(content: drawing)
     let ink = UIColor(red: 0.13, green: 0.19, blue: 0.24, alpha: 1)
@@ -782,7 +823,9 @@ func writeFloorPDF(_ plan: FloorPlan, to url: URL, showFurniture: Bool, edited: 
         for (row, mark) in marks.enumerated() {
             let y = y + CGFloat(18 + row * 18)
             rule(x: x, y: y - 3, width: width)
-            text("\(mark.id)  \(mark.feature.kind.rawValue.capitalized)", x: x, y: y, size: 9)
+            let needsRescan = mark.feature.kind == .wall && rescanWallIDs.contains(mark.id)
+            let feature = "\(mark.id)  \(mark.feature.kind.rawValue.capitalized)"
+            text(needsRescan ? "\(feature)  ·  Rescan" : feature, x: x, y: y, size: 9)
             text(FloorPlan.metric(mark.width), x: lengthX, y: y, size: 9)
             let featureHeight: String
             if let top = mark.feature.topY, let bottom = mark.feature.bottomY,
@@ -811,6 +854,12 @@ func writeFloorPDF(_ plan: FloorPlan, to url: URL, showFurniture: Bool, edited: 
         text("Walls: thick line   •   Door: thin leaf   •   Opening: dashed gap   •   Window: double line",
              x: 36, y: 560, size: 10, color: detail)
         if let footer { text(footer, x: 36, y: 576, size: 9, color: detail) }
+        if !flagged.isEmpty {
+            let listed = flagged.prefix(8).joined(separator: ", ")
+            let more = flagged.count > 8 ? " and \(flagged.count - 8) more (see measurements)" : ""
+            text("Rescan \(listed)\(more). Striped walls need another pass. A diamond marks a short segment.",
+                 x: 36, y: 591, size: 9, weight: .semibold)
+        }
         text("1", x: 746, y: 576, size: 9, color: detail)
 
         let rowsPerPage = 24

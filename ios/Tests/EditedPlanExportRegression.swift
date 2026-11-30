@@ -59,12 +59,21 @@ struct EditedPlanExportRegression {
         defer {
             try? files.removeItem(at: scan.directory)
             try? files.removeItem(at: cacheRoot)
+            try? files.removeItem(at: URL.cachesDirectory.appending(path: "WallRescanPlans").appending(path: scan.id.uuidString))
         }
         let source = scan.directory.appending(path: "Scan.json")
         try originalBytes.write(to: source)
         let capturedAudit = DimensionFeature.choices(in: scan.floorPlan)
         let originalURL = try requireValue(scan.preparePDF(showFurniture: false), "Captured plan PDF is missing")
         let originalPDFBytes = try Data(contentsOf: originalURL)
+        let reviewedPDF = try requireValue(scan.preparePDF(showFurniture: false, rescanWallIDs: [hiddenID, revisedID]),
+                                           "Missing reviewed PDF")
+        let reviewedText = try pdfText(at: reviewedPDF)
+        try require(reviewedPDF != originalURL && reviewedText.table.contains("\(hiddenID) Wall · Rescan") &&
+                    reviewedText.table.contains("\(revisedID) Wall · Rescan"), "Reopened captured PDF lost the rescan flags")
+        try require(scan.preparePDF(showFurniture: false, rescanWallIDs: [revisedID, hiddenID]) == reviewedPDF &&
+                    scan.preparePDF(showFurniture: false, rescanWallIDs: [hiddenID]) != reviewedPDF,
+                    "Cached review PDF does not match the visible flag set")
 
         let baseline = PlanEditStore.load(original: original, directory: scan.directory)
         try require(!baseline.hasEdits && baseline.problem == nil, "Fresh package should open in the captured state")
@@ -92,6 +101,18 @@ struct EditedPlanExportRegression {
         var expectedIDs = originalIDs
         expectedIDs.remove(at: hidden)
         try require(edits.effectivePlan.referenceIDs == expectedIDs, "Hiding one wall must preserve every surviving reference ID")
+        guard let untouched = wallIndices.dropFirst().first(where: { $0 != revised }), let untouchedID = originalIDs[untouched] else {
+            throw Failure("Fixture needs an untouched wall for rescan review")
+        }
+        let review = SavedWallReview.reviewed([hiddenID: .limitedReturnEvidence, revisedID: .alignmentDisagreement,
+                                              untouchedID: .alignmentDisagreement])
+        let editedFlags = review.flags(in: edits.effectivePlan, original: original)
+        try require(Set(editedFlags.keys) == [untouchedID], "Moved or hidden walls inherited warnings about their captured positions")
+        let editedReviewPDF = try scan.editedPDF(plan: edits.effectivePlan, revision: edits.changeToken, showFurniture: false,
+                                                 rescanWallIDs: Set(editedFlags.keys))
+        let reviewedRows = try pdfText(at: editedReviewPDF).table
+        try require(reviewedRows.contains("\(untouchedID) Wall · Rescan") && !reviewedRows.contains("\(revisedID) Wall · Rescan"),
+                    "Edited review PDF carried over stale wall flags")
         let effectiveAudit = DimensionFeature.choices(in: edits.effectivePlan)
         let editedWall = try requireValue(effectiveAudit.first { $0.id == revisedID }, "Revised wall ID is missing")
         try require(abs(editedWall.scanMeters - Double(newLength)) < 1e-9, "Effective wall length did not reflect its endpoint")

@@ -33,5 +33,6 @@ sources+=("$source_dir/PlanEditor.swift")
 "$build_dir/fixtures"
 
 "${compile[@]}" "${sources[@]}" "$source_dir/DimensionChecks.swift" \
+    "$source_dir/OBJFields.swift" "$source_dir/WallRescanAnalysis.swift" "$source_dir/SavedWallReview.swift" \
     "$test_dir/EditedPlanExportRegression.swift" -o "$build_dir/edited-export"
 "$build_dir/edited-export"

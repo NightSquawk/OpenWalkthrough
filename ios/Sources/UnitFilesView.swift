@@ -10,6 +10,7 @@ struct UnitFilesView: View {
     @State private var context = ""
     @State private var furnished = false
     @State private var previewPlan: FloorPlan?
+    @State private var wallReview: SavedWallReview = .checking
     @State private var originalPDF: URL?
     @State private var editedPDF: URL?
     @State private var planIssue: String?
@@ -44,7 +45,8 @@ struct UnitFilesView: View {
                         preview = Preview(title: editedPDF == nil ? "Floor plan" : "Edited floor plan", content: .pdfFile(file))
                     }
                 } label: {
-                    FloorDrawing(plan: previewPlan, showFurniture: furnished)
+                    FloorDrawing(plan: previewPlan, showFurniture: furnished,
+                                 rescanWallIDs: Set(wallReview.flags(in: previewPlan, original: scan.floorPlan).keys))
                         .frame(height: 195).clipShape(.rect(cornerRadius: 6))
                         .accessibilityLabel("Preview floor plan PDF")
                 }.buttonStyle(.plain).disabled(editedPDF == nil && originalPDF == nil)
@@ -117,6 +119,12 @@ struct UnitFilesView: View {
         .onChange(of: furnished) { _, _ in preparePlans() }
         .onReceive(NotificationCenter.default.publisher(for: InspectionStore.didSave)) { _ in refreshReport() }
         .onReceive(NotificationCenter.default.publisher(for: PropertyLabels.didSave)) { _ in refreshReport() }
+        .task(id: scan.id) {
+            if let review = try? await SavedWallReview.load(for: scan), !Task.isCancelled {
+                wallReview = review
+                preparePlans()
+            }
+        }
         .task(id: scan.id) {
             let raw = scan.rawURL
             hasTour = (try? await propertyTourWork { try PropertyTour.hasViewpoints(raw: raw) }) ?? false
@@ -199,12 +207,15 @@ struct UnitFilesView: View {
         planIssue = nil
         guard let original = scan.floorPlan else { return }
         previewPlan = original
+        if case .checking = wallReview { return }
         do {
-            originalPDF = try scan.preparePDF(showFurniture: furnished)
+            originalPDF = try scan.preparePDF(showFurniture: furnished,
+                                              rescanWallIDs: Set(wallReview.flags(in: original, original: original).keys))
             let edits = PlanEditStore.load(original: original, directory: scan.directory)
             planIssue = edits.problem
             if edits.hasEdits {
-                editedPDF = try scan.editedPDF(plan: edits.effectivePlan, revision: edits.changeToken, showFurniture: furnished)
+                editedPDF = try scan.editedPDF(plan: edits.effectivePlan, revision: edits.changeToken, showFurniture: furnished,
+                                                rescanWallIDs: Set(wallReview.flags(in: edits.effectivePlan, original: original).keys))
                 previewPlan = edits.effectivePlan
             }
         } catch { planIssue = error.localizedDescription }

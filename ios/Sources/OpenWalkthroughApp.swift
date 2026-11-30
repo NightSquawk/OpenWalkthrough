@@ -376,9 +376,11 @@ struct ScanDetail: View {
     @State private var editingPlan = false
     @State private var showOriginal = false
     @State private var expandedModel = false
+    @State private var wallReview: SavedWallReview = .checking
 
     private var showingEdits: Bool { edits?.hasEdits == true && !showOriginal }
     private var displayedPlan: FloorPlan? { showingEdits ? edits?.effectivePlan : scan.floorPlan }
+    private var rescanFlags: [String: WallRescanReason] { wallReview.flags(in: displayedPlan, original: scan.floorPlan) }
 
     private struct PhotoSummary: Decodable {
         let texturedTriangles: Int
@@ -406,6 +408,9 @@ struct ScanDetail: View {
                     savedViewer
                 } else if scan.triangles > 0 {
                     NavigationLink("View measured geometry") { SavedMeshView(url: scan.meshURL) }
+                }
+                if mode == .plan, displayedPlan != nil {
+                    WallRescanGuide(review: wallReview, flags: rescanFlags)
                 }
                 if scan.floorPlan != nil && (mode == .plan || mode == .room) {
                     if edits?.hasEdits == true {
@@ -459,6 +464,12 @@ struct ScanDetail: View {
             preparePDF()
             readPhotoReport()
         }
+        .task(id: scan.id) {
+            if let review = try? await SavedWallReview.load(for: scan), !Task.isCancelled {
+                wallReview = review
+                preparePDF()
+            }
+        }
         .onChange(of: showFurniture) { _, _ in preparePDF() }
         .onChange(of: showOriginal) { _, _ in preparePDF() }
         .onChange(of: processing.revision) { _, _ in
@@ -505,7 +516,7 @@ struct ScanDetail: View {
             switch mode {
             case .plan:
                 if let plan = displayedPlan {
-                    FloorDrawing(plan: plan, showFurniture: showFurniture) { id in
+                    FloorDrawing(plan: plan, showFurniture: showFurniture, rescanWallIDs: Set(rescanFlags.keys)) { id in
                         measurement = DimensionFeature.choices(in: scan.floorPlan).first { $0.id == id }
                     }
                 }
@@ -603,11 +614,13 @@ struct ScanDetail: View {
     }
 
     private func preparePDF() {
+        if case .checking = wallReview { pdfURL = nil; return }
         do {
+            let ids = Set(rescanFlags.keys)
             if showingEdits, let edits {
-                pdfURL = try scan.editedPDF(plan: edits.effectivePlan, revision: edits.changeToken, showFurniture: showFurniture)
+                pdfURL = try scan.editedPDF(plan: edits.effectivePlan, revision: edits.changeToken, showFurniture: showFurniture, rescanWallIDs: ids)
             } else {
-                pdfURL = try scan.preparePDF(showFurniture: showFurniture)
+                pdfURL = try scan.preparePDF(showFurniture: showFurniture, rescanWallIDs: ids)
             }
             exportIssue = nil
         }
