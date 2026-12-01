@@ -144,7 +144,8 @@ struct SavedScan: Codable, Identifiable, Sendable {
             } ?? 0
             let room = (try? Data(contentsOf: url.appending(path: "CapturedRoom.json")))
                 .flatMap { try? JSONDecoder().decode(CapturedRoom.self, from: $0) }
-            let plan = room.flatMap { $0.walls.isEmpty ? nil : FloorPlan(room: $0) }
+            let roomPlan = room.flatMap { $0.walls.isEmpty ? nil : FloorPlan(room: $0) }
+            let plan = roomPlan ?? (try? StairCaptureDocument.read(in: url))?.plan
             guard count > 0 || triangles > 0 || plan != nil else { return nil }
             let date = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
             return Self(id: id, date: date, triangles: triangles, floorPlan: plan,

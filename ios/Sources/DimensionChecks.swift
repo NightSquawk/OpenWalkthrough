@@ -167,12 +167,13 @@ struct DimensionChecksView: View {
     @State private var exporting = false
     @FocusState private var focusedField: InputField?
 
-    init(scan: SavedScan, initialFeatureID: String? = nil, editedPlan: FloorPlan? = nil) {
+    init(scan: SavedScan, initialFeatureID: String? = nil, measuredPlan: FloorPlan? = nil, editedPlan: FloorPlan? = nil) {
         editedFeatures = editedPlan.map { DimensionFeature.choices(in: $0) }
         self.scan = scan
-        let choices = DimensionFeature.choices(in: scan.floorPlan)
+        let original = measuredPlan ?? scan.floorPlan
+        let choices = DimensionFeature.choices(in: original)
         features = choices
-        drawingAngle = scan.floorPlan?.roomGeometry.drawingAngle ?? 0
+        drawingAngle = original?.roomGeometry.drawingAngle ?? 0
         _selectedID = State(initialValue: choices.first { $0.id == initialFeatureID }?.id ?? choices.first?.id ?? "")
     }
 

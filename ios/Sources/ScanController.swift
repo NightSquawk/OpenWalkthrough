@@ -31,6 +31,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
     @Published private(set) var tracking = "Starting tracking"
     @Published private(set) var triangleCount = 0
     @Published private(set) var livePlan: FloorPlan?
+    @Published private(set) var liveStairSnapshot: StairScanSnapshot?
     let walkthroughMiniMap = WalkthroughMiniMapState()
     @Published private(set) var depthSample: DepthPreview?
     @Published private(set) var depthIssue: String?
@@ -81,6 +82,11 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
     private var roomSession: RoomCaptureSession?
     private var snapshot: [MeshChunk] = []
     private var latestRoom: CapturedRoom?
+    private var stairCapture = StairScanCapture()
+    private var stairUpdate: Task<Void, Never>?
+    private var nextStairUpdate = 0.0
+    private var nextStairCheckpoint = 0.0
+    private var attemptedStairCheckpoint = false
     private var nextRoomUpdate = 0.0
     private var lastFrameTime = -1.0
     private var lastFreshFrameAt = 0.0
@@ -610,6 +616,11 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         }
         lastFreshFrameAt = now
         lastFrameTime = frame.timestamp
+        if case .normal = frame.camera.trackingState {
+            let position = frame.camera.transform.columns.3
+            stairCapture.append(.init(time: frame.timestamp, x: Double(position.x), y: Double(position.y), z: Double(position.z)))
+        } else { stairCapture.interrupt() }
+        updateLiveStairs(at: now)
         flashlightHasFreshFrame = captureVisible && sceneActive
         if mode == .mesh && captureVisible && sceneActive {
             if case .normal = frame.camera.trackingState {
@@ -642,6 +653,41 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         }
         if status != tracking { tracking = status; diagnostics?.note("tracking_changed", status) }
         diagnostics?.recordFrame(frame)
+    }
+
+    private func updateLiveStairs(at now: Double) {
+        guard now >= nextStairUpdate, stairUpdate == nil else { return }
+        nextStairUpdate = now + 1.25
+        guard stairCapture.hasLevelEvidence, let livePlan else {
+            if liveStairSnapshot != nil {
+                liveStairSnapshot = nil
+                walkthroughMiniMap.setLevels([])
+            }
+            return
+        }
+        let observations = stairCapture, id = runID
+        let showMiniMap = mode == .mesh
+        let folder = SavedScan.directory.appending(path: id.uuidString, directoryHint: .isDirectory)
+        let checkpoint = now >= nextStairCheckpoint
+        if checkpoint { nextStairCheckpoint = now + 15; attemptedStairCheckpoint = true }
+        stairUpdate = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                let document = observations.document(base: livePlan)
+                let snapshot = StairScanSnapshot(document: document)
+                var writeIssue: String?
+                if checkpoint {
+                    do { try document.save(in: folder) }
+                    catch { writeIssue = error.localizedDescription }
+                }
+                return (snapshot, writeIssue, showMiniMap ? MiniMapDrawing.levels(for: snapshot) : [])
+            }.value
+            guard !Task.isCancelled, let self, self.runID == id else { return }
+            self.stairUpdate = nil
+            guard self.state == .scanning else { return }
+            self.liveStairSnapshot = result.0
+            self.walkthroughMiniMap.setLevels(result.2)
+            if let issue = result.1 { self.diagnostics?.note("stair_checkpoint", issue) }
+        }
     }
 
     private func checkDepthConfiguration(frame: ARFrame, now: Double) {
@@ -852,6 +898,13 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         snapshot = []
         livePlan = nil
         latestRoom = nil
+        stairUpdate?.cancel()
+        stairUpdate = nil
+        stairCapture = StairScanCapture()
+        liveStairSnapshot = nil
+        nextStairUpdate = 0
+        nextStairCheckpoint = 0
+        attemptedStairCheckpoint = false
         depthSample = nil
         building = false
         if let previousIdleSetting {
@@ -879,6 +932,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
             if now >= self.nextRoomUpdate {
                 self.nextRoomUpdate = now + (self.mode == .room ? 0.2 : 0.45)
                 let plan = FloorPlan(room: room)
+                self.stairCapture.observe(room: room, plan: plan)
                 self.livePlan = plan
                 if self.mode == .mesh { self.walkthroughMiniMap.setDrawing(MiniMapDrawing(plan: plan)) }
             }
@@ -930,6 +984,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
             do {
                 let finalRoom = try await RoomBuilder(options: [.beautifyObjects]).capturedRoom(from: data)
                 if finalRoom.walls.isEmpty && room?.walls.isEmpty == false {
+                    stairCapture.observe(room: finalRoom, plan: FloorPlan(room: finalRoom))
                     issue = "The final room estimate had no walls. Showing the last live room estimate."
                 } else { room = finalRoom }
             } catch {
@@ -938,9 +993,24 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
             }
         }
         if let room { diagnostics?.recordRoom(room, update: .final) }
-        let plan = room.flatMap { $0.walls.isEmpty ? nil : FloorPlan(room: $0) }
-        if plan == nil && issue == nil { issue = "RoomPlan did not detect any walls." }
-        if plan == nil { diagnostics?.record(.noWalls) }
+        let finalPlan = room.map(FloorPlan.init(room:))
+        if let room, let finalPlan { stairCapture.observe(room: room, plan: finalPlan) }
+        let hasFinalWalls = finalPlan?.features.contains(where: { $0.kind == .wall }) == true
+        let hasLevelEvidence = stairCapture.hasLevelEvidence
+        var plan = hasFinalWalls ? finalPlan : nil
+        // The in-flight checkpoint must finish before the immutable final sidecar replaces it.
+        await stairUpdate?.value
+        var stairDocument: StairCaptureDocument?
+        if hasLevelEvidence || attemptedStairCheckpoint || !hasFinalWalls {
+            let observations = stairCapture, base = finalPlan ?? FloorPlan(features: [])
+            let document = await Task.detached(priority: .userInitiated) { observations.document(base: base) }.value
+            if hasLevelEvidence || attemptedStairCheckpoint { stairDocument = document }
+            if hasLevelEvidence || (!hasFinalWalls && document.plan.features.contains(where: { $0.kind == .wall })) {
+                plan = document.plan
+            }
+        }
+        if !hasFinalWalls && issue == nil { issue = "RoomPlan did not detect walls in the final room estimate." }
+        if !hasFinalWalls { diagnostics?.record(.noWalls) }
         let chunks = snapshot
         snapshot = []
         let stats = await frameDrain?.value
@@ -953,7 +1023,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         var recordedScan: SavedScan?
         do {
             diagnostics?.record(.saving)
-            let scan = try await save(chunks: chunks, plan: plan, room: room, issue: combinedIssue.isEmpty ? nil : combinedIssue, frames: paired)
+            let scan = try await save(chunks: chunks, plan: plan, stairDocument: stairDocument, room: room, issue: combinedIssue.isEmpty ? nil : combinedIssue, frames: paired)
             scans.insert(scan, at: 0)
             diagnostics?.record(.saved)
             diagnostics?.note("outputs", "triangles=\(scan.triangles) features=\(scan.floorPlan?.features.count ?? 0)")
@@ -981,7 +1051,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         } else { showPaused(saved) }
     }
 
-    private func save(chunks: [MeshChunk], plan: FloorPlan?, room: CapturedRoom?, issue: String?, frames: Int) async throws -> SavedScan {
+    private func save(chunks: [MeshChunk], plan: FloorPlan?, stairDocument: StairCaptureDocument?, room: CapturedRoom?, issue: String?, frames: Int) async throws -> SavedScan {
         let files = FileManager.default
         let directory = SavedScan.directory.appending(path: runID.uuidString, directoryHint: .isDirectory)
         let meshURL = directory.appending(path: ".Room.tmp")
@@ -1006,6 +1076,10 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         if let room {
             do { try JSONEncoder().encode(room).write(to: directory.appending(path: "CapturedRoom.json"), options: .atomic) }
             catch { issues.append("Room data export: \(error.localizedDescription)") }
+        }
+        if let stairDocument {
+            do { try await Task.detached(priority: .userInitiated) { try stairDocument.save(in: directory) }.value }
+            catch { issues.append("Stair and level measurements: \(error.localizedDescription)") }
         }
         let scan = SavedScan(id: runID, date: .now, triangles: triangles, floorPlan: plan, issue: issues.isEmpty ? nil : issues.joined(separator: " "), recordedFrames: frames)
         try JSONEncoder().encode(scan).write(to: directory.appending(path: "Scan.json"), options: .atomic)

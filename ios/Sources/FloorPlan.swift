@@ -161,15 +161,17 @@ struct FloorPlan: Codable, Sendable {
         for object in room.objects {
             features.append(Self.objectFeature(object))
         }
-        let floors = room.floors.compactMap { floor -> FloorPolygon? in
-            // RoomPlan reports a polygon in the surface's local plane, which may be rotated into X/Z.
-            let corners = floor.polygonCorners.map { Self.world($0, floor.transform) }
-            let heights = corners.map { Double($0.y) }
-            guard heights.allSatisfy(\.isFinite), let low = heights.min(), let high = heights.max(),
-                  high - low <= 0.12, let outline = RoomGeometry.floorOutline(corners.map(Self.project)) else { return nil }
-            return FloorPolygon(outline: outline, elevation: heights.reduce(0, +) / Double(heights.count))
-        }
-        self.init(features: features.filter { $0.outline.allSatisfy(RoomGeometry.isFinite) }, floorPolygons: floors)
+        self.init(features: features.filter { $0.outline.allSatisfy(RoomGeometry.isFinite) },
+                  floorPolygons: room.floors.compactMap(Self.floorPolygon))
+    }
+
+    static func floorPolygon(_ floor: CapturedRoom.Surface) -> FloorPolygon? {
+        // RoomPlan reports a polygon in the surface's local plane, which may be rotated into X/Z.
+        let corners = floor.polygonCorners.map { Self.world($0, floor.transform) }
+        let heights = corners.map { Double($0.y) }
+        guard heights.allSatisfy(\.isFinite), let low = heights.min(), let high = heights.max(),
+              high - low <= 0.12, let outline = RoomGeometry.floorOutline(corners.map(Self.project)) else { return nil }
+        return FloorPolygon(outline: outline, elevation: heights.reduce(0, +) / Double(heights.count))
     }
 
     static func objectLabel(_ category: CapturedRoom.Object.Category, attributes: [any CapturedRoomAttribute]) -> String {
@@ -179,6 +181,7 @@ struct FloorPlan: Codable, Sendable {
             if types == [.cabinet] { return Fixture.cupboard.rawValue }
             if types == [.shelf] { return Fixture.shelf.rawValue }
             return "Storage"
+        case .stairs: return "Stairs"
         case .refrigerator: return Fixture.fridge.rawValue
         case .stove: return Fixture.stove.rawValue
         case .oven: return Fixture.oven.rawValue
@@ -278,25 +281,60 @@ struct FloorPlan: Codable, Sendable {
     }
 }
 
+struct PlanStairSymbol {
+    let outline: [CGPoint]
+    let label: String
+
+    /// RoomPlan supplies the staircase box. Conventional crossbars mark its footprint.
+    static func crossbars(in points: [CGPoint]) -> [(CGPoint, CGPoint)] {
+        guard points.count == 4 else { return [] }
+        let i = RoomGeometry.distance(points[0], points[1]) >= RoomGeometry.distance(points[1], points[2]) ? 0 : 1
+        func between(_ start: CGPoint, _ end: CGPoint, at t: CGFloat) -> CGPoint {
+            CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+        }
+        return [0.2, 0.4, 0.6, 0.8].map { t in
+            (between(points[i], points[(i + 1) % 4], at: t), between(points[(i + 3) % 4], points[(i + 2) % 4], at: t))
+        }
+    }
+}
+
+struct PlanMapFrame {
+    let angle: CGFloat
+    let bounds: CGRect
+
+    init?(points: [CGPoint], angle: CGFloat) {
+        let rotation = CGAffineTransform(rotationAngle: -angle)
+        let rotated = points.filter(RoomGeometry.isFinite).map { $0.applying(rotation) }
+        guard let left = rotated.map(\.x).min(), let right = rotated.map(\.x).max(),
+              let top = rotated.map(\.y).min(), let bottom = rotated.map(\.y).max() else { return nil }
+        self.angle = angle
+        self.bounds = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    }
+}
+
 struct FloorDrawing: View {
     let plan: FloorPlan
     var showFurniture = true
     var showLowConfidenceFurniture = true
     var dimensionOverflowNote = "More dimensions in PDF"
     var rescanWallIDs: Set<String> = []
+    var stairs: [PlanStairSymbol] = []
+    var mapFrame: PlanMapFrame?
 
     var onSelectMeasurement: ((String) -> Void)?
 
     var body: some View {
         let drawing = PlanDrawing(plan: plan, showFurniture: showFurniture,
-                                  showLowConfidenceFurniture: showLowConfidenceFurniture, rescanWallIDs: rescanWallIDs)
+                                  showLowConfidenceFurniture: showLowConfidenceFurniture, rescanWallIDs: rescanWallIDs,
+                                  stairs: stairs, mapFrame: mapFrame)
         let rescan = drawing.rescanReferences
         let canvas = Canvas { context, size in
             drawing.draw(in: context, size: size, dimensionOverflowNote: dimensionOverflowNote)
         }
         .background(.white)
         .accessibilityLabel("Floor plan with \(plan.features.filter { $0.kind != .object }.count) structural features")
-        .accessibilityValue(rescan.isEmpty ? "" : "Walls to rescan: \(rescan.joined(separator: ", "))")
+        .accessibilityValue((stairs.map(\.label) + (rescan.isEmpty ? [] : ["Walls to rescan: \(rescan.joined(separator: ", "))"]))
+            .joined(separator: ". "))
         if let onSelectMeasurement {
             GeometryReader { proxy in
                 canvas.contentShape(Rectangle()).onTapGesture { point in
@@ -418,6 +456,8 @@ struct PlanDrawing {
     private let measuredFloors: [[CGPoint]]
     private let wallPieces: [(id: String, points: [CGPoint])]
     private let rescanWallIDs: Set<String>
+    private let stairs: [PlanStairSymbol]
+    private let mapFrame: PlanMapFrame?
     fileprivate var rescanReferences: [String] {
         marks.filter { $0.feature.kind == .wall && rescanWallIDs.contains($0.id) }.map(\.id)
     }
@@ -427,8 +467,11 @@ struct PlanDrawing {
     private static let window = Color(red: 0.05, green: 0.38, blue: 0.58)
     private static let rescanInk = Color(red: 0.60, green: 0.21, blue: 0.06)
 
-    init(plan: FloorPlan, showFurniture: Bool, showLowConfidenceFurniture: Bool, rescanWallIDs: Set<String> = []) {
+    init(plan: FloorPlan, showFurniture: Bool, showLowConfidenceFurniture: Bool, rescanWallIDs: Set<String> = [],
+         stairs: [PlanStairSymbol] = [], mapFrame: PlanMapFrame? = nil) {
         self.rescanWallIDs = rescanWallIDs
+        self.stairs = stairs
+        self.mapFrame = mapFrame
         geometry = plan.roomGeometry
         measuredFloors = plan.floorPolygons.map(\.outline).filter { $0.count >= 3 && $0.allSatisfy(RoomGeometry.isFinite) }
         var marks = PlanMark.marks(for: plan).filter { mark in
@@ -479,29 +522,24 @@ struct PlanDrawing {
 
     private func layout(for size: CGSize, compact: Bool = false) -> (area: CGRect, plot: CGRect, scale: CGFloat, transform: CGAffineTransform)? {
         guard size.width >= 96, size.height >= 96 else { return nil }
-        let structure = marks.filter { $0.feature.kind != .object }
-        let fitMarks = structure.isEmpty ? marks : structure
-        let angle = geometry.drawingAngle
-        func rotate(_ point: CGPoint) -> CGPoint {
-            CGPoint(x: point.x * cos(angle) + point.y * sin(angle),
-                    y: -point.x * sin(angle) + point.y * cos(angle))
+        func localFrame() -> PlanMapFrame? {
+            let structure = marks.filter { $0.feature.kind != .object }
+            let fitMarks = structure.isEmpty ? marks : structure
+            var fitPoints = fitMarks.flatMap(\.points) + geometry.footprint + stairs.flatMap(\.outline)
+            if compact { fitPoints += measuredFloors.flatMap { $0 } }
+            fitPoints += marks.compactMap { $0.feature.doorSwing?.sector($0.feature.outline)?.arc }.flatMap { $0 }
+            return PlanMapFrame(points: fitPoints, angle: geometry.drawingAngle)
         }
-        let arcs = marks.compactMap { $0.feature.doorSwing?.sector($0.feature.outline)?.arc }.flatMap { $0 }
-        var fitPoints = fitMarks.flatMap(\.points)
-        fitPoints.append(contentsOf: geometry.footprint)
-        if compact { fitPoints += measuredFloors.flatMap { $0 } }
-        fitPoints.append(contentsOf: arcs)
-        let extents = fitPoints.map(rotate)
-        guard let left = extents.map(\.x).min(), let right = extents.map(\.x).max(),
-              let top = extents.map(\.y).min(), let bottom = extents.map(\.y).max() else { return nil }
+        guard let frame = mapFrame ?? localFrame() else { return nil }
+        let angle = frame.angle
         let planArea = CGRect(x: 8, y: 8, width: size.width - 16, height: size.height - (compact ? 16 : 34))
         let plot = compact ? planArea.insetBy(dx: 3, dy: 3)
             : planArea.insetBy(dx: min(46, planArea.width * 0.15), dy: min(42, planArea.height * 0.15))
-        let scale = min(plot.width / max(0.1, right - left), plot.height / max(0.1, bottom - top))
+        let scale = min(plot.width / max(0.1, frame.bounds.width), plot.height / max(0.1, frame.bounds.height))
         let transform = CGAffineTransform(a: cos(angle) * scale, b: -sin(angle) * scale,
                                           c: sin(angle) * scale, d: cos(angle) * scale,
-                                          tx: plot.midX - (left + right) / 2 * scale,
-                                          ty: plot.midY - (top + bottom) / 2 * scale)
+                                          tx: plot.midX - frame.bounds.midX * scale,
+                                          ty: plot.midY - frame.bounds.midY * scale)
         return (planArea, plot, scale, transform)
     }
 
@@ -533,7 +571,9 @@ struct PlanDrawing {
             layer.clip(to: Path(planArea))
             let fill = geometry.floorIsInferred ? Color(red: 0.96, green: 0.97, blue: 0.98)
                 : Color(red: 0.94, green: 0.97, blue: 0.98)
-            let outlines = compact && !measuredFloors.isEmpty ? measuredFloors : [geometry.footprint]
+            // On a storey page, only an observed floor surface establishes its filled footprint.
+            // In particular, unassigned walls may occupy different vertical levels.
+            let outlines = mapFrame != nil || (compact && !measuredFloors.isEmpty) ? measuredFloors : [geometry.footprint]
             for outline in outlines {
                 let floor = Self.path(outline.map(display), closed: true)
                 layer.fill(floor, with: .color(fill))
@@ -566,9 +606,16 @@ struct PlanDrawing {
             for mark in displayed where mark.feature.kind != .wall && mark.feature.kind != .object {
                 drawSymbol(mark, in: layer)
             }
+            var stairBadges = [CGRect]()
+            for symbol in stairs {
+                if let used = drawStair(symbol.outline.map(display), label: symbol.label, in: layer,
+                                        bounds: planArea, occupied: stairBadges) {
+                    stairBadges.append(used)
+                }
+            }
             guard !compact else { return }
             let center = CGPoint(x: plot.midX, y: plot.midY)
-            var badges: [CGRect] = []
+            var badges = stairBadges
             for mark in displayed where mark.feature.kind == .wall && rescanWallIDs.contains(mark.id) && mark.width * scale < 12 {
                 badges.append(drawRescanDiamond(at: RoomGeometry.midpoint(of: mark.points), center: center, in: layer))
             }
@@ -589,6 +636,35 @@ struct PlanDrawing {
             for point in points.dropFirst() { path.addLine(to: point) }
             if closed { path.closeSubpath() }
         }
+    }
+
+    private func drawStair(_ points: [CGPoint], label: String, in context: GraphicsContext, bounds: CGRect,
+                           occupied: [CGRect]) -> CGRect? {
+        guard points.count >= 3 else { return nil }
+        let color = Color(red: 0.02, green: 0.37, blue: 0.31)
+        let footprint = Self.path(points, closed: true)
+        context.fill(footprint, with: .color(color.opacity(0.14)))
+        context.stroke(footprint, with: .color(color), lineWidth: 1.6)
+        for (a, b) in PlanStairSymbol.crossbars(in: points) {
+            context.stroke(Self.path([a, b]), with: .color(color), lineWidth: 0.85)
+        }
+        let rect = footprint.boundingRect
+        let text = context.resolve(Text(label).font(.system(size: 9, weight: .semibold)).foregroundStyle(color))
+        let size = text.measure(in: bounds.size)
+        let x = min(max(rect.midX, bounds.minX + size.width / 2 + 3), bounds.maxX - size.width / 2 - 3)
+        let candidates = [CGPoint(x: x, y: rect.maxY + size.height / 2 + 2),
+                          CGPoint(x: x, y: rect.minY - size.height / 2 - 2),
+                          CGPoint(x: rect.maxX + size.width / 2 + 4, y: rect.midY),
+                          CGPoint(x: rect.minX - size.width / 2 - 4, y: rect.midY)]
+        let captions = candidates.map { center in
+            CGRect(x: center.x - size.width / 2 - 2, y: center.y - size.height / 2,
+                   width: size.width + 4, height: size.height)
+        }
+        guard let caption = captions.first(where: { box in bounds.contains(box) && !occupied.contains { $0.intersects(box) } })
+            else { return rect }
+        context.fill(Path(roundedRect: caption, cornerRadius: 2), with: .color(.white.opacity(0.94)))
+        context.draw(text, at: CGPoint(x: caption.midX, y: caption.midY))
+        return caption.union(rect)
     }
 
     // Point the diamond at the return from outside the footprint, where it won't cover the measured line.
@@ -654,7 +730,7 @@ struct PlanDrawing {
         let label = Text(FloorPlan.metric(meters, digits: meters >= 1 ? 0 : 2))
             .font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(Self.ink)
         context.draw(label, at: CGPoint(x: end + 5, y: y - 1), anchor: .leading)
-        if bounds.width > 205, !geometry.footprint.isEmpty {
+        if bounds.width > 205, !geometry.footprint.isEmpty, mapFrame == nil || !measuredFloors.isEmpty {
             let state = geometry.floorIsInferred ? "Inferred floor" : "Scanned floor"
             context.draw(Text(state).font(.system(size: 9)).foregroundStyle(Self.detail),
                          at: CGPoint(x: bounds.maxX - 12, y: y - 1), anchor: .trailing)
@@ -785,13 +861,41 @@ func writeFloorPDF(_ plan: FloorPlan, to url: URL) throws {
 @MainActor
 func writeFloorPDF(_ plan: FloorPlan, to url: URL, showFurniture: Bool, edited: Bool = false,
                    rescanWallIDs: Set<String> = []) throws {
-    let bounds = CGRect(x: 0, y: 0, width: 792, height: 612)
+    let section = PlanPDFSection(plan: plan)
+    try writePlanPDF([section], to: url, showFurniture: showFurniture, edited: edited, rescanWallIDs: rescanWallIDs)
+}
+
+struct PlanPDFSection {
+    let plan: FloorPlan
+    var levelTitle: String?
+    var detail: String?
+    var stairs: [PlanStairSymbol] = []
+    var mapFrame: PlanMapFrame?
+}
+
+@MainActor
+func writePlanPDF(_ sections: [PlanPDFSection], to url: URL, showFurniture: Bool, edited: Bool,
+                  rescanWallIDs: Set<String>) throws {
+    try UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 792, height: 612)).writePDF(to: url) { pdf in
+        var page = 0
+        for section in sections {
+            drawPlanPDFSection(section, in: pdf, page: &page, showFurniture: showFurniture, edited: edited,
+                               rescanWallIDs: rescanWallIDs)
+        }
+    }
+}
+
+@MainActor
+private func drawPlanPDFSection(_ section: PlanPDFSection, in pdf: UIGraphicsPDFRendererContext, page: inout Int,
+                                showFurniture: Bool, edited: Bool, rescanWallIDs: Set<String>) {
+    let plan = section.plan
     let marks = PlanMark.marks(for: plan).filter { $0.feature.kind != .object }
     let inventory = PlanMark.inventory(for: plan, includeObjects: showFurniture)
-    let drawingRect = CGRect(x: 28, y: 73, width: 736, height: 465)
+    let drawingTop: CGFloat = section.detail == nil ? 73 : 89
+    let drawingRect = CGRect(x: 28, y: drawingTop, width: 736, height: 538 - drawingTop)
     let flagged = marks.filter { $0.feature.kind == .wall && rescanWallIDs.contains($0.id) }.map(\.id)
     let drawing = FloorDrawing(plan: plan, showFurniture: showFurniture, dimensionOverflowNote: "See measurement pages",
-                               rescanWallIDs: rescanWallIDs)
+                               rescanWallIDs: rescanWallIDs, stairs: section.stairs, mapFrame: section.mapFrame)
         .frame(width: drawingRect.width, height: drawingRect.height)
     let renderer = ImageRenderer(content: drawing)
     let ink = UIColor(red: 0.13, green: 0.19, blue: 0.24, alpha: 1)
@@ -837,61 +941,65 @@ func writeFloorPDF(_ plan: FloorPlan, to url: URL, showFurniture: Bool, edited: 
             text(featureHeight, x: heightX, y: y, size: 9)
         }
     }
-    try UIGraphicsPDFRenderer(bounds: bounds).writePDF(to: url) { pdf in
+    func beginPage(_ heading: String, number: inout Int) {
         pdf.beginPage()
-        text(edited ? "Edited room floor plan" : "Room floor plan", x: 36, y: 28, size: 25, weight: .semibold)
-        let basis = edited ? "Plan includes manual corrections in meters" : "Scan estimates in meters"
-        text("\(basis)  ·  \(height)", x: 37, y: 59, size: 10, color: detail)
-        renderer.render { _, draw in
-            let context = pdf.cgContext
-            context.saveGState()
-            context.translateBy(x: drawingRect.minX, y: drawingRect.maxY)
-            context.scaleBy(x: 1, y: -1)
-            draw(context)
-            context.restoreGState()
+        number += 1
+        let title = section.levelTitle.map { "\($0) · \(heading)" } ?? heading
+        text(title, x: 36, y: 28, size: 25, weight: .semibold)
+        text(String(number), x: 746, y: 576, size: 9, color: detail)
+    }
+    beginPage(edited ? "Edited room floor plan" : "Room floor plan", number: &page)
+    let basis = edited ? "Plan includes manual corrections in meters" : "Scan estimates in meters"
+    if let status = section.detail { text(status, x: 37, y: 59, size: 10, weight: .semibold) }
+    text("\(basis)  ·  \(height)", x: 37, y: section.detail == nil ? 59 : 75, size: 10, color: detail)
+    renderer.render { _, draw in
+        let context = pdf.cgContext
+        context.saveGState()
+        context.translateBy(x: drawingRect.minX, y: drawingRect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        draw(context)
+        context.restoreGState()
+    }
+    rule(x: 36, y: 551, width: 720)
+    text("Walls: thick line   •   Door: thin leaf   •   Opening: dashed gap   •   Window: double line",
+         x: 36, y: 560, size: 10, color: detail)
+    var key = [String]()
+    if !section.stairs.isEmpty {
+        let labels = Set(section.stairs.map(\.label)).sorted().joined(separator: ", ")
+        key.append("\(labels) (teal crossbars).")
+    }
+    if let footer { key.append(footer) }
+    text(key.joined(separator: "  "), x: 36, y: 576, size: 9, color: detail)
+    if !flagged.isEmpty {
+        let listed = flagged.prefix(8).joined(separator: ", ")
+        let more = flagged.count > 8 ? " and \(flagged.count - 8) more (see measurements)" : ""
+        text("Rescan \(listed)\(more). Striped walls need another pass. A diamond marks a short segment.",
+             x: 36, y: 591, size: 9, weight: .semibold)
+    }
+    let rowsPerPage = 24
+    for start in stride(from: 0, to: marks.count, by: rowsPerPage) {
+        beginPage(edited ? "Edited plan measurements" : "Scan measurements", number: &page)
+        text("Lengths follow the feature in plan. Heights use the observed vertical span.", x: 37, y: 62, size: 10, color: detail)
+        measurementRows(marks[start..<min(start + rowsPerPage, marks.count)], x: 37, y: 94, width: 600)
+    }
+    for start in stride(from: 0, to: inventory.count, by: rowsPerPage) {
+        beginPage("Fixtures and furnishings", number: &page)
+        if inventory.contains(where: { $0.feature.doorSwing != nil }) {
+            text("Door arcs show a nominal 90° swing. Radius is estimated from the opening width.",
+                 x: 37, y: 62, size: 10, color: detail)
         }
-        rule(x: 36, y: 551, width: 720)
-        text("Walls: thick line   •   Door: thin leaf   •   Opening: dashed gap   •   Window: double line",
-             x: 36, y: 560, size: 10, color: detail)
-        if let footer { text(footer, x: 36, y: 576, size: 9, color: detail) }
-        if !flagged.isEmpty {
-            let listed = flagged.prefix(8).joined(separator: ", ")
-            let more = flagged.count > 8 ? " and \(flagged.count - 8) more (see measurements)" : ""
-            text("Rescan \(listed)\(more). Striped walls need another pass. A diamond marks a short segment.",
-                 x: 36, y: 591, size: 9, weight: .semibold)
-        }
-        text("1", x: 746, y: 576, size: 9, color: detail)
-
-        let rowsPerPage = 24
-        for start in stride(from: 0, to: marks.count, by: rowsPerPage) {
-            pdf.beginPage()
-            text(edited ? "Edited plan measurements" : "Scan measurements", x: 36, y: 28, size: 25, weight: .semibold)
-            text("Lengths follow the feature in plan. Heights use the observed vertical span.", x: 37, y: 62, size: 10, color: detail)
-            measurementRows(marks[start..<min(start + rowsPerPage, marks.count)], x: 37, y: 94, width: 600)
-            text(String(start / rowsPerPage + 2), x: 746, y: 576, size: 9, color: detail)
-        }
-        for start in stride(from: 0, to: inventory.count, by: rowsPerPage) {
-            pdf.beginPage()
-            text("Fixtures and furnishings", x: 36, y: 28, size: 25, weight: .semibold)
-            if inventory.contains(where: { $0.feature.doorSwing != nil }) {
-                text("Door arcs show a nominal 90° swing. Radius is estimated from the opening width.",
-                     x: 37, y: 62, size: 10, color: detail)
+        text("ID", x: 37, y: 92, size: 9, weight: .semibold)
+        text("Feature", x: 102, y: 92, size: 9, weight: .semibold)
+        text("Source", x: 300, y: 92, size: 9, weight: .semibold)
+        for (offset, mark) in inventory[start..<min(start + rowsPerPage, inventory.count)].enumerated() {
+            let y = CGFloat(112 + offset * 18)
+            rule(x: 37, y: y - 3, width: 710)
+            text(mark.id, x: 37, y: y, size: 9)
+            text(mark.inventoryLabel, x: 102, y: y, size: 9)
+            text(mark.inventorySource, x: 300, y: y, size: 9)
+            if mark.feature.doorSwing != nil {
+                text("Radius ≈ \(FloorPlan.metric(mark.width))", x: 601, y: y, size: 9)
             }
-            text("ID", x: 37, y: 92, size: 9, weight: .semibold)
-            text("Feature", x: 102, y: 92, size: 9, weight: .semibold)
-            text("Source", x: 300, y: 92, size: 9, weight: .semibold)
-            for (offset, mark) in inventory[start..<min(start + rowsPerPage, inventory.count)].enumerated() {
-                let y = CGFloat(112 + offset * 18)
-                rule(x: 37, y: y - 3, width: 710)
-                text(mark.id, x: 37, y: y, size: 9)
-                text(mark.inventoryLabel, x: 102, y: y, size: 9)
-                text(mark.inventorySource, x: 300, y: y, size: 9)
-                if mark.feature.doorSwing != nil {
-                    text("Radius ≈ \(FloorPlan.metric(mark.width))", x: 601, y: y, size: 9)
-                }
-            }
-            let page = 2 + (marks.count + rowsPerPage - 1) / rowsPerPage + start / rowsPerPage
-            text(String(page), x: 746, y: 576, size: 9, color: detail)
         }
     }
 }

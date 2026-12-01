@@ -29,16 +29,21 @@ final class ScanDiagnostics {
 
     let fileURL: URL
     private let writer: ScanDiagnosticsWriter
-    private let started = ProcessInfo.processInfo.systemUptime
+    private let clock: @Sendable () -> Double
+    private let started: Double
     private let includeDepth: Bool
     private var lastFrameAt = -Double.infinity
     private var lastFrameTimestamp = -Double.infinity
     private var lastDepthAt = -Double.infinity
     private var lastRoomAt = -Double.infinity
     private var counts = ProducerCounts()
+    private var wallMonitor = DiagnosticWallMonitor()
     private var closeTask: Task<Void, Error>?
 
-    init(runID: UUID, directory: URL, includeDepth: Bool = false) throws {
+    init(runID: UUID, directory: URL, includeDepth: Bool = false,
+         clock: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }) throws {
+        self.clock = clock
+        started = clock()
         self.includeDepth = includeDepth
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var localDirectory = directory
@@ -52,12 +57,22 @@ final class ScanDiagnostics {
 
     deinit {
         if closeTask == nil {
-            writer.finish(.abandoned, elapsed: ProcessInfo.processInfo.systemUptime - started, counts: counts)
+            let now = clock() - started
+            var finalCounts = counts
+            finalCounts.trackingContinuity.end(at: now)
+            writer.finish(.abandoned, elapsed: now, counts: finalCounts)
         }
     }
 
     func record(_ event: Event) {
-        submitControl("lifecycle", EventPayload(event: event))
+        guard closeTask == nil else { return }
+        let now = elapsed
+        switch event {
+        case .scanning: counts.trackingContinuity.begin(at: now)
+        case .finishRequested, .captureEnded, .processing: counts.trackingContinuity.end(at: now)
+        default: break
+        }
+        submitControl("lifecycle", EventPayload(event: event), at: now)
     }
 
     /// Only app-generated status text and numeric totals belong in this stream.
@@ -85,16 +100,49 @@ final class ScanDiagnostics {
 
     /// Accepts polling or delegate delivery. At most one frame's depth buffers wait on the writer.
     func recordFrame(_ frame: ARFrame) {
+        recordFrame(timestamp: frame.timestamp, tracking: Self.tracking(frame.camera.trackingState),
+                    camera: { Self.metadata(frame, tracking: $0) }, depthBuffers: {
+            frame.sceneDepth.map { DepthBuffers(depth: $0.depthMap, confidence: $0.confidenceMap) }
+        })
+    }
+
+    func recordFrame(timestamp: Double, tracking: @autoclosure () -> String,
+                     camera: (String) -> FrameMetadata, depthBuffers: () -> DepthBuffers?) {
         let now = elapsed
-        guard closeTask == nil, now - lastFrameAt >= 0.5,
-              frame.timestamp.isFinite, frame.timestamp > lastFrameTimestamp else { return }
+        guard closeTask == nil, counts.trackingContinuity.windowEndSeconds == nil,
+              now.isFinite, now - lastFrameAt >= 0.5, timestamp.isFinite, timestamp > lastFrameTimestamp else { return }
         lastFrameAt = now
-        lastFrameTimestamp = frame.timestamp
+        lastFrameTimestamp = timestamp
+        let state = tracking()
+        // Writer congestion and the diagnostic file cap can drop individual records. They cannot
+        // turn an observed tracking problem into an apparent gap in the terminal summary.
+        counts.trackingContinuity.observe(state, at: now)
         guard writer.reserve(.frame) else {
             counts.framesDroppedByQueue += 1
             return
         }
+        let metadata = camera(state)
+        let depth: FrameDepth
+        if !includeDepth {
+            depth = .disabled
+        } else if counts.depthSamplesOffered >= Header.depthLimit {
+            counts.framesWithoutDepthDueToBudget += 1
+            depth = .budgetExhausted
+        } else if now - lastDepthAt < 2 {
+            depth = .throttled
+        } else if let sample = depthBuffers() {
+            depth = .available(sample)
+            counts.depthSamplesOffered += 1
+            lastDepthAt = now
+        } else {
+            depth = .unavailable
+        }
+        writer.submit("ar_frame", lane: .frame, elapsed: now) {
+            FramePayload(camera: metadata, depth: depth)
+        }
+    }
 
+    private static func metadata(_ frame: ARFrame, tracking: String) -> FrameMetadata {
         let camera = frame.camera
         let pose = camera.transform
         let k = camera.intrinsics
@@ -104,7 +152,7 @@ final class ScanDiagnostics {
             mesh.vertices += anchor.geometry.vertices.count
             mesh.faces += anchor.geometry.faces.count
         }
-        let metadata = FrameMetadata(
+        return FrameMetadata(
             arTimestampSeconds: frame.timestamp,
             cameraToWorldColumnMajor: [pose.columns.0, pose.columns.1, pose.columns.2, pose.columns.3]
                 .flatMap { [$0.x, $0.y, $0.z, $0.w] }.map { $0.isFinite ? $0 : nil },
@@ -112,24 +160,10 @@ final class ScanDiagnostics {
                 .flatMap { [$0.x, $0.y, $0.z] }.map { $0.isFinite ? $0 : nil },
             imageWidthPixels: Int(camera.imageResolution.width),
             imageHeightPixels: Int(camera.imageResolution.height),
-            tracking: Self.tracking(camera.trackingState),
+            tracking: tracking,
             worldMapping: Self.mapping(frame.worldMappingStatus),
             mesh: mesh
         )
-        let depth: FrameDepth
-        if !includeDepth {
-            depth = .disabled
-        } else if now - lastDepthAt < 2 {
-            depth = .throttled
-        } else if let sample = frame.sceneDepth {
-            depth = .available(DepthBuffers(depth: sample.depthMap, confidence: sample.confidenceMap))
-            lastDepthAt = now
-        } else {
-            depth = .unavailable
-        }
-        writer.submit("ar_frame", lane: .frame, elapsed: now) {
-            FramePayload(camera: metadata, depth: depth)
-        }
     }
 
     /// RoomPlan updates are coalesced to one per second. Final rooms bypass the update interval.
@@ -149,6 +183,7 @@ final class ScanDiagnostics {
         case .final:
             lane = .control
         }
+        recordWallFits(room.walls.prefix(DiagnosticWallMonitor.wallLimit).compactMap(Self.wallFit), at: now)
         guard writer.reserve(lane) else {
             if update == .update { counts.roomUpdatesDroppedByQueue += 1 }
             else { counts.controlsDroppedByQueue += 1 }
@@ -166,6 +201,26 @@ final class ScanDiagnostics {
         writer.submit("room_plan", lane: lane, elapsed: now) { payload }
     }
 
+    func recordWallFits(_ walls: [DiagnosticWallFit], at now: Double) {
+        guard closeTask == nil else { return }
+        if let revision = wallMonitor.inspect(walls, at: now) {
+            submitControl("wall_fit_revision", revision, at: now)
+        }
+        counts.wallFits = wallMonitor.summary
+    }
+
+    private static func wallFit(_ surface: CapturedRoom.Surface) -> DiagnosticWallFit? {
+        guard surface.curve == nil else { return nil }
+        let t = surface.transform, center = t.columns.3
+        let width = surface.dimensions.x * 0.5
+        let extent = t.columns.0 * width
+        let halfHeight = abs(t.columns.1.y * surface.dimensions.y) * 0.5
+        return DiagnosticWallFit(id: surface.identifier,
+                                 start: SIMD2(Double(center.x - extent.x), Double(center.z - extent.z)),
+                                 end: SIMD2(Double(center.x + extent.x), Double(center.z + extent.z)),
+                                 bottom: Double(center.y - halfHeight), top: Double(center.y + halfHeight))
+    }
+
     /// Stop accepting records immediately. Await .value to confirm the file was synchronized and closed.
     /// This unstructured task also runs when called from a cancelled scan task or synchronous defer.
     @discardableResult
@@ -173,6 +228,7 @@ final class ScanDiagnostics {
         if let closeTask { return closeTask }
         let finalElapsed = elapsed
         let writer = writer
+        counts.trackingContinuity.end(at: finalElapsed)
         let finalCounts = counts
         let task = Task<Void, Error> {
             try await withCheckedThrowingContinuation { continuation in
@@ -185,15 +241,15 @@ final class ScanDiagnostics {
         return task
     }
 
-    private var elapsed: Double { ProcessInfo.processInfo.systemUptime - started }
+    private var elapsed: Double { clock() - started }
 
-    private func submitControl<Payload: Encodable & Sendable>(_ kind: String, _ payload: Payload) {
+    private func submitControl<Payload: Encodable & Sendable>(_ kind: String, _ payload: Payload, at now: Double? = nil) {
         guard closeTask == nil else { return }
         guard writer.reserve(.control) else {
             counts.controlsDroppedByQueue += 1
             return
         }
-        writer.submit(kind, lane: .control, elapsed: elapsed) { payload }
+        writer.submit(kind, lane: .control, elapsed: now ?? elapsed) { payload }
     }
 
     private static func tracking(_ state: ARCamera.TrackingState) -> String {
@@ -224,7 +280,16 @@ final class ScanDiagnostics {
 }
 
 private struct Header: Encodable {
+    static let depthLimit = 160
     let schemaVersion = 1
+    let maxDepthSamples = Self.depthLimit
+    let wallFitAccounting = "Changes to RoomPlan's estimate for the same straight wall UUID over a shared span. Neither cause nor physical wall movement is inferred."
+    let wallFitAngleThresholdDegrees = DiagnosticWallMonitor.angleThresholdDegrees
+    let wallFitPerpendicularThresholdMeters = DiagnosticWallMonitor.shiftThresholdMeters
+    let wallFitReferenceLimit = DiagnosticWallMonitor.wallLimit
+    let wallFitEventLimit = DiagnosticWallMonitor.eventLimit
+    let trackingGapThresholdSeconds = DiagnosticTrackingContinuity.gapThreshold
+    let trackingAccounting = "Polling elapsed time within active capture. Equal adjacent states accrue interval seconds. Changes accrue transition seconds. Intervals over the gap threshold are unobserved gaps. Short unsampled start/end intervals are unobserved edges. Normal tracking does not measure pose or geometry accuracy."
     let runID: UUID
     let depthEnabled: Bool
     let poseTranslationUnits = "meters"
@@ -246,13 +311,13 @@ private struct ErrorPayload: Encodable, Sendable {
     let code: Int?
 }
 
-private struct MeshCounts: Encodable, Sendable {
+struct MeshCounts: Encodable, Sendable {
     var anchors = 0
     var vertices = 0
     var faces = 0
 }
 
-private struct FrameMetadata: Encodable, Sendable {
+struct FrameMetadata: Encodable, Sendable {
     let arTimestampSeconds: Double
     let cameraToWorldColumnMajor: [Float?]
     let imageIntrinsicsColumnMajor: [Float?]
@@ -274,6 +339,7 @@ private struct FramePayload: Encodable, Sendable {
         switch depth {
         case .disabled: result = ("disabled", nil)
         case .throttled: result = ("throttled", nil)
+        case .budgetExhausted: result = ("budget_exhausted", nil)
         case .unavailable: result = ("unavailable", nil)
         case .available(let buffers):
             let sample = buffers.sample()
@@ -285,7 +351,7 @@ private struct FramePayload: Encodable, Sendable {
 }
 
 private enum FrameDepth: Sendable {
-    case disabled, throttled, unavailable
+    case disabled, throttled, budgetExhausted, unavailable
     case available(DepthBuffers)
 }
 
@@ -299,11 +365,11 @@ private struct DepthSample: Encodable, Sendable {
 }
 
 /// Only these retained buffers cross to the writer. The writer locks them for read-only access.
-private struct DepthBuffers: @unchecked Sendable {
+struct DepthBuffers: @unchecked Sendable {
     let depth: CVPixelBuffer
     let confidence: CVPixelBuffer?
 
-    func sample() -> DepthSample? {
+    fileprivate func sample() -> DepthSample? {
         let width = CVPixelBufferGetWidth(depth)
         let height = CVPixelBufferGetHeight(depth)
         let format = CVPixelBufferGetPixelFormatType(depth)
@@ -387,7 +453,111 @@ private struct RoomPayload: Encodable, Sendable {
     let objects: ConfidenceCounts
 }
 
+/// Only adjacent samples with the same ARKit state contribute to that state's observed duration.
+/// The first and last sample bound an episode. Unseen time never adds to a tracking-loss interval.
+private struct DiagnosticTrackingContinuity: Encodable, Sendable {
+    static let gapThreshold = 2.0
+    struct Totals: Encodable, Sendable {
+        var polls = 0
+        var intervalSeconds = 0.0
+
+        mutating func record(_ seconds: Double) {
+            polls += 1
+            intervalSeconds += seconds
+        }
+    }
+    private enum State { case normal, limited, unavailable, unknown }
+    private var previous: State?
+    private var previousWasRelocalizing = false
+    var windowStartSeconds: Double?
+    var windowEndSeconds: Double?
+    var firstPollSeconds: Double?
+    var lastPollSeconds: Double?
+    var normal = Totals()
+    var limited = Totals()
+    var unavailable = Totals()
+    var unknown = Totals()
+    var relocalizingPolls = 0
+    var relocalizingIntervalSeconds = 0.0
+    var transitionIntervals = 0
+    var transitionSeconds = 0.0
+    var unobservedEdgeSeconds = 0.0
+    var gapCount = 0
+    var gapSeconds = 0.0
+    var longestGapSeconds = 0.0
+    var longestGapStartSeconds: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case windowStartSeconds, windowEndSeconds, firstPollSeconds, lastPollSeconds
+        case normal, limited, unavailable, unknown, relocalizingPolls, relocalizingIntervalSeconds, transitionIntervals, transitionSeconds
+        case unobservedEdgeSeconds, gapCount, gapSeconds, longestGapSeconds, longestGapStartSeconds
+    }
+
+    mutating func begin(at time: Double) {
+        if windowStartSeconds == nil { windowStartSeconds = time }
+    }
+
+    mutating func observe(_ tracking: String, at time: Double) {
+        begin(at: time)
+        let state: State
+        if tracking == "normal" { state = .normal }
+        else if tracking == "not_available" { state = .unavailable }
+        else if tracking.hasPrefix("limited_") { state = .limited }
+        else { state = .unknown }
+        let relocalizing = tracking == "limited_relocalizing"
+        if relocalizing { relocalizingPolls += 1 }
+        var observedSeconds = 0.0
+        if let last = lastPollSeconds, let previous {
+            let delta = time - last
+            if delta > Self.gapThreshold { addGap(from: last, seconds: delta) }
+            else if previous == state { observedSeconds = delta }
+            else {
+                transitionIntervals += 1
+                transitionSeconds += delta
+            }
+        } else if let start = windowStartSeconds {
+            firstPollSeconds = time
+            addEdge(from: start, to: time)
+        }
+        switch state {
+        case .normal: normal.record(observedSeconds)
+        case .limited: limited.record(observedSeconds)
+        case .unavailable: unavailable.record(observedSeconds)
+        case .unknown: unknown.record(observedSeconds)
+        }
+        if relocalizing && previousWasRelocalizing { relocalizingIntervalSeconds += observedSeconds }
+        lastPollSeconds = time
+        previous = state
+        previousWasRelocalizing = relocalizing
+    }
+
+    mutating func end(at time: Double) {
+        guard windowEndSeconds == nil, let last = lastPollSeconds ?? windowStartSeconds, time >= last else { return }
+        addEdge(from: last, to: time)
+        windowEndSeconds = time
+    }
+
+    private mutating func addEdge(from start: Double, to end: Double) {
+        let delta = end - start
+        if delta > Self.gapThreshold { addGap(from: start, seconds: delta) }
+        else { unobservedEdgeSeconds += delta }
+    }
+
+    private mutating func addGap(from start: Double, seconds: Double) {
+        gapCount += 1
+        gapSeconds += seconds
+        if seconds > longestGapSeconds {
+            longestGapStartSeconds = start
+            longestGapSeconds = seconds
+        }
+    }
+}
+
 private struct ProducerCounts: Encodable, Sendable {
+    var trackingContinuity = DiagnosticTrackingContinuity()
+    var wallFits = DiagnosticWallMonitor.Summary()
+    var depthSamplesOffered = 0
+    var framesWithoutDepthDueToBudget = 0
     var framesDroppedByQueue = 0
     var roomUpdatesReceived = 0
     var roomUpdatesCoalesced = 0
@@ -430,6 +600,9 @@ private final class ScanDiagnosticsWriter: @unchecked Sendable {
     private var lastSync = ProcessInfo.processInfo.systemUptime
 
     init(url: URL, header: Header) throws {
+        // A pair of 64×48 grids uses at most 20,480 base64 bytes per depth offer (3.125 MiB
+        // for 160 offers). Suppress optional JSON slash escaping to keep that bound exact.
+        encoder.outputFormatting = [.withoutEscapingSlashes]
         let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
             guard let path else { errno = EINVAL; return -1 }
             return Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_t(0o600))

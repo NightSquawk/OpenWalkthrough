@@ -66,6 +66,7 @@ enum SavedWallReview: Sendable {
 struct WallRescanGuide: View {
     let review: SavedWallReview
     let flags: [String: WallRescanReason]
+    var visibleInVersion: Int? = nil
 
     var body: some View {
         switch review {
@@ -85,7 +86,7 @@ struct WallRescanGuide: View {
                     }
                 }.accessibilityElement(children: .combine)
             }
-            if flags.count < all.count {
+            if (visibleInVersion ?? flags.count) < all.count {
                 Text("Open Original scan to see rescan flags for walls moved or hidden in this version.")
                     .font(.footnote).foregroundStyle(.secondary)
             }

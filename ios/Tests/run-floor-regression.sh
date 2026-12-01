@@ -14,6 +14,7 @@ trap 'rm -rf -- "$build_dir"' EXIT
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 support="$sdk/System/iOSSupport"
 sources=("$source_dir/FloorPlan.swift" "$source_dir/RoomGeometry.swift" "$source_dir/SavedScan.swift")
+sources+=("$source_dir/StairEvidence.swift" "$source_dir/StairScanCapture.swift" "$source_dir/StoreyPlanPage.swift")
 for renderer in "$source_dir"/Floor*.swift; do
     if [[ "$renderer" != "$source_dir/FloorPlan.swift" ]]; then
         sources+=("$renderer")
@@ -24,6 +25,13 @@ compile=(xcrun swiftc -sdk "$sdk" -target arm64-apple-ios18.0-macabi
          -F "$support/System/Library/Frameworks" -L "$support/usr/lib")
 "${compile[@]}" "${sources[@]}" "$test_dir/FloorRegression.swift" -o "$build_dir/floor-regression"
 "$build_dir/floor-regression" "$@"
+
+"${compile[@]}" "${sources[@]}" "$source_dir/WalkthroughMiniMap.swift" "$test_dir/StoreyPlanRenderingRegression.swift" \
+    -o "$build_dir/storey-rendering"
+"$build_dir/storey-rendering"
+
+"${compile[@]}" "${sources[@]}" "$test_dir/StairCaptureRegression.swift" -o "$build_dir/stair-capture"
+"$build_dir/stair-capture"
 
 sources+=("$source_dir/PlanEditor.swift")
 "${compile[@]}" "${sources[@]}" "$test_dir/PlanEditorRegression.swift" -o "$build_dir/plan-editor"
@@ -36,3 +44,8 @@ sources+=("$source_dir/PlanEditor.swift")
     "$source_dir/OBJFields.swift" "$source_dir/WallRescanAnalysis.swift" "$source_dir/SavedWallReview.swift" \
     "$test_dir/EditedPlanExportRegression.swift" -o "$build_dir/edited-export"
 "$build_dir/edited-export"
+
+"${compile[@]}" "${sources[@]}" "$source_dir/OBJFields.swift" "$source_dir/WallRescanAnalysis.swift" \
+    "$source_dir/SavedWallReview.swift" "$source_dir/SavedFloorMaps.swift" \
+    "$test_dir/SavedFloorMapsRegression.swift" -o "$build_dir/saved-floor-maps"
+"$build_dir/saved-floor-maps"

@@ -114,7 +114,7 @@ private struct VisitToolLinks: View {
     var body: some View {
         Section {
             NavigationLink { SavedAreaLabelsView(scan: scan) } label: { Label("Rooms and floors", systemImage: "square.3.layers.3d") }
-            if scan.floorPlan != nil {
+            if SavedFloorMaps.hasStoredPlan(for: scan) {
                 NavigationLink { ScanDetail(scan: scan, processing: processing, preferredPlan: true) } label: {
                     Label("Floor plan", systemImage: "ruler")
                 }

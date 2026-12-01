@@ -4,6 +4,24 @@ Capture a room with a LiDAR-equipped iPhone running iOS 18 or later. Saved visit
 
 Open a saved visit’s **Floor plan** to see which walls would benefit from another pass. A rust-colored stripe identifies a wall where the upper LiDAR surface disagrees with the plan or where a short adjoining wall has little supporting geometry. A diamond pinpoints the shortest segments. **Walls to rescan** lists the wall IDs and how to capture them. The exported floor plan repeats the flags in its drawing and measurement table.
 
+## Stairs and levels
+
+For two floors in one building, keep the scan running. Sweep the floor at the foot of the staircase, follow the flight at a comfortable walking pace, then capture the landing and nearby floor and walls. The mini-map shows the stair footprint and uses camera elevation to select the level. The status below the preview shows when the scan has found stairs or still needs a landing. **Pause** and **Resume** start a separate coordinate system and remain appropriate for a detached building.
+
+Open the visit’s **Floor plan** and use **Floor level** to switch levels. The plan distinguishes a floor measured by RoomPlan, a floor elevation estimated from a continuous walk up or down the stairs, and a possible level with an unmeasured landing. Elevations are relative to the lowest established level in the scan. The drawn bars identify a stair footprint and are schematic. A suggested level carries no floor dimensions until measured. **Files** previews and exports the levels together in one PDF. The saved Room 3D and Photo 3D viewers have separate rendering paths.
+
+## Repeated passes and tracking
+
+If the live view reports lost tracking, point the phone at a recognizable doorway or corner from the same scan and wait for tracking to recover. Two passes can place a wall differently even while camera tracking reports normal. For recordings made with build 20, open **Files → Recording and diagnostics → Scan tracking** to see tracking interruptions, gaps between samples, and the strongest recorded change to a wall estimate. The summary stays on the device. The bounded budget for diagnostic depth samples is separate from the original RGB-D recording.
+
+To compare a quick and a slow recording on a computer with Python 3 and NumPy, use a local copy of each scan part containing `Scan.json` and `raw/`.
+
+```sh
+python3 scripts/compare-scan-passes.py QUICK_PART SLOW_PART
+```
+
+The report compares nearby-in-time views with later views of the same wall **within each recording**, then compares those measurements between the two recordings. Camera origins can differ. `--diagnostics-a` and `--diagnostics-b` accept separate diagnostic log files. `--json` includes timestamps and match counts. The analysis requires valid people masks by default. For recordings without mask metadata, `--allow-unmasked` includes those frames and counts their contribution separately. A report with insufficient overlapping depth cannot establish the size or cause of a discrepancy.
+
 ## Share a saved scan
 
 1. In **Settings → Sharing server**, enter the HTTPS origin and bearer token for your OpenWalkthrough server. **Check connection** reads the library. **Save connection** stores the destination and credential together in the device’s Keychain. HTTP loopback is supported for local development. On a physical iPhone, loopback addresses refer to the iPhone itself.
@@ -33,6 +51,8 @@ The app is written to `Build/Products/Release-iphoneos/OpenWalkthrough.app` unde
 python3 ios/Tests/run-sharing-regression.py
 bash ios/Tests/run-ai-connection-regression.sh
 bash ios/Tests/run-floor-regression.sh
+bash ios/Tests/run-stair-evidence-regression.sh
+bash ios/Tests/run-diagnostic-tracking-regression.sh
 bash ios/Tests/run-wall-rescan-regression.sh
 bash ios/Tests/run-walkthrough-regression.sh
 bash ios/Tests/run-coverage-regression.sh

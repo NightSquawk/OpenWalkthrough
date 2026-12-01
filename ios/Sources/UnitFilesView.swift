@@ -9,8 +9,8 @@ struct UnitFilesView: View {
     @ObservedObject var processing: PhotoProcessing
     @State private var context = ""
     @State private var furnished = false
-    @State private var previewPlan: FloorPlan?
-    @State private var wallReview: SavedWallReview = .checking
+    @State private var drawing: SavedPlanDrawing?
+    @State private var floorMaps = SavedFloorMaps()
     @State private var originalPDF: URL?
     @State private var editedPDF: URL?
     @State private var planIssue: String?
@@ -39,18 +39,20 @@ struct UnitFilesView: View {
             if !context.isEmpty {
                 Text(context).font(.subheadline).foregroundStyle(.secondary).listRowSeparator(.hidden)
             }
-            if let previewPlan {
+            if let drawing {
+                let page = drawing.pages.first
                 Button {
                     if let file = editedPDF ?? originalPDF {
                         preview = Preview(title: editedPDF == nil ? "Floor plan" : "Edited floor plan", content: .pdfFile(file))
                     }
                 } label: {
-                    FloorDrawing(plan: previewPlan, showFurniture: furnished,
-                                 rescanWallIDs: Set(wallReview.flags(in: previewPlan, original: scan.floorPlan).keys))
+                    FloorDrawing(plan: page?.plan ?? drawing.plan, showFurniture: furnished, rescanWallIDs: Set(drawing.flags.keys),
+                                 stairs: page?.stairs ?? [], mapFrame: page?.frame)
                         .frame(height: 195).clipShape(.rect(cornerRadius: 6))
                         .accessibilityLabel("Preview floor plan PDF")
                 }.buttonStyle(.plain).disabled(editedPDF == nil && originalPDF == nil)
             }
+            if let issue = floorMaps.issue { Text(issue).font(.footnote) }
             if let originalPDF {
                 existingFile(editedPDF == nil ? "Floor plan" : "Original floor plan", type: "PDF", icon: "doc.richtext", color: .red,
                              file: originalPDF, content: .pdfFile(originalPDF))
@@ -101,7 +103,7 @@ struct UnitFilesView: View {
         .navigationTitle("Files")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            if scan.floorPlan != nil {
+            if drawing != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         Toggle("Include furniture in floor plans", isOn: $furnished)
@@ -120,8 +122,8 @@ struct UnitFilesView: View {
         .onReceive(NotificationCenter.default.publisher(for: InspectionStore.didSave)) { _ in refreshReport() }
         .onReceive(NotificationCenter.default.publisher(for: PropertyLabels.didSave)) { _ in refreshReport() }
         .task(id: scan.id) {
-            if let review = try? await SavedWallReview.load(for: scan), !Task.isCancelled {
-                wallReview = review
+            if let maps = try? await SavedFloorMaps.load(for: scan), !Task.isCancelled {
+                floorMaps = maps
                 preparePlans()
             }
         }
@@ -201,22 +203,19 @@ struct UnitFilesView: View {
     }
 
     private func preparePlans() {
-        previewPlan = nil
         originalPDF = nil
         editedPDF = nil
         planIssue = nil
-        guard let original = scan.floorPlan else { return }
-        previewPlan = original
-        if case .checking = wallReview { return }
+        drawing = floorMaps.drawing(for: scan, edits: nil)
+        guard let originalDrawing = drawing else { return }
         do {
-            originalPDF = try scan.preparePDF(showFurniture: furnished,
-                                              rescanWallIDs: Set(wallReview.flags(in: original, original: original).keys))
+            originalPDF = try originalDrawing.pdf(for: scan, furnished: furnished)
+            guard let original = scan.floorPlan else { return }
             let edits = PlanEditStore.load(original: original, directory: scan.directory)
             planIssue = edits.problem
-            if edits.hasEdits {
-                editedPDF = try scan.editedPDF(plan: edits.effectivePlan, revision: edits.changeToken, showFurniture: furnished,
-                                                rescanWallIDs: Set(wallReview.flags(in: edits.effectivePlan, original: original).keys))
-                previewPlan = edits.effectivePlan
+            if edits.hasEdits, let edited = floorMaps.drawing(for: scan, edits: edits) {
+                editedPDF = try edited.pdf(for: scan, furnished: furnished)
+                drawing = edited
             }
         } catch { planIssue = error.localizedDescription }
     }
