@@ -11,7 +11,8 @@ struct UnitFilesView: View {
     @State private var furnished = false
     @State private var drawing: SavedPlanDrawing?
     @State private var floorMaps = SavedFloorMaps()
-    @State private var originalPDF: URL?
+    @State private var planPDF: URL?
+    @State private var capturedPDF: URL?
     @State private var editedPDF: URL?
     @State private var planIssue: String?
     @State private var latestInspection: InspectionVisit?
@@ -42,7 +43,7 @@ struct UnitFilesView: View {
             if let drawing {
                 let page = drawing.pages.first
                 Button {
-                    if let file = editedPDF ?? originalPDF {
+                    if let file = editedPDF ?? planPDF {
                         preview = Preview(title: editedPDF == nil ? "Floor plan" : "Edited floor plan", content: .pdfFile(file))
                     }
                 } label: {
@@ -50,12 +51,16 @@ struct UnitFilesView: View {
                                  stairs: page?.stairs ?? [], mapFrame: page?.frame)
                         .frame(height: 195).clipShape(.rect(cornerRadius: 6))
                         .accessibilityLabel("Preview floor plan PDF")
-                }.buttonStyle(.plain).disabled(editedPDF == nil && originalPDF == nil)
+                }.buttonStyle(.plain).disabled(editedPDF == nil && planPDF == nil)
             }
             if let issue = floorMaps.issue { Text(issue).font(.footnote) }
-            if let originalPDF {
-                existingFile(editedPDF == nil ? "Floor plan" : "Original floor plan", type: "PDF", icon: "doc.richtext", color: .red,
-                             file: originalPDF, content: .pdfFile(originalPDF))
+            if let planPDF {
+                existingFile(floorMaps.alignment != nil ? "Alignment review floor plan" : (editedPDF == nil ? "Floor plan" : "Original floor plan"), type: "PDF", icon: "doc.richtext", color: .red,
+                             file: planPDF, content: .pdfFile(planPDF))
+            }
+            if let capturedPDF {
+                existingFile("Original floor plan", type: "PDF", icon: "doc.richtext", color: .red,
+                             file: capturedPDF, content: .pdfFile(capturedPDF))
             }
             if let editedPDF {
                 existingFile("Edited floor plan", type: "PDF", icon: "doc.richtext", color: .red,
@@ -85,12 +90,12 @@ struct UnitFilesView: View {
             }
             Section {
                 NavigationLink {
-                    ShareScanView(scan: scan, planURL: editedPDF ?? originalPDF, editedPlan: editedPDF != nil)
+                    ShareScanView(scan: scan, planURL: editedPDF ?? planPDF, editedPlan: editedPDF != nil)
                 } label: { Label("Share to server", systemImage: "square.and.arrow.up") }
             }
             Section("Scan files") {
                 if FileManager.default.fileExists(atPath: scan.meshURL.path) {
-                    existingFile("Measured mesh", type: "OBJ", icon: "cube.transparent", color: .teal,
+                    existingFile(SavedMeshView.title, type: "OBJ", icon: "cube.transparent", color: .teal, detail: SavedMeshView.detail,
                                  file: scan.meshURL, content: .mesh(scan.meshURL))
                 }
                 if FileManager.default.fileExists(atPath: scan.pointCloudURL.path) {
@@ -121,13 +126,18 @@ struct UnitFilesView: View {
         .onChange(of: furnished) { _, _ in preparePlans() }
         .onReceive(NotificationCenter.default.publisher(for: InspectionStore.didSave)) { _ in refreshReport() }
         .onReceive(NotificationCenter.default.publisher(for: PropertyLabels.didSave)) { _ in refreshReport() }
-        .task(id: scan.id) {
+        .onReceive(NotificationCenter.default.publisher(for: RegistrationLocation.didPublish).receive(on: RunLoop.main)) { notification in
+            guard notification.object as? URL == scan.directory.standardizedFileURL else { return }
+            if case .html = preview?.content { preview = nil }
+            if export?.registration != nil { exporting = false; export = nil }
+        }
+        .task(id: "\(scan.id)-\(processing.revision)") {
             if let maps = try? await SavedFloorMaps.load(for: scan), !Task.isCancelled {
                 floorMaps = maps
                 preparePlans()
             }
         }
-        .task(id: scan.id) {
+        .task(id: "\(scan.id)-\(processing.revision)") {
             let raw = scan.rawURL
             hasTour = (try? await propertyTourWork { try PropertyTour.hasViewpoints(raw: raw) }) ?? false
         }
@@ -158,8 +168,8 @@ struct UnitFilesView: View {
         } message: { Text(issue ?? "") }
     }
 
-    private func existingFile(_ title: String, type: String, icon: String, color: Color, file: URL, content: Preview.Content) -> some View {
-        fileRow(title, type: type, icon: icon, color: color, open: { preview = Preview(title: title, content: content) }) {
+    private func existingFile(_ title: String, type: String, icon: String, color: Color, detail: String? = nil, file: URL, content: Preview.Content) -> some View {
+        fileRow(title, type: type, icon: icon, color: color, detail: detail, open: { preview = Preview(title: title, content: content) }) {
             ShareLink(item: file) { exportIcon(title, type: type) }
         }
     }
@@ -203,13 +213,16 @@ struct UnitFilesView: View {
     }
 
     private func preparePlans() {
-        originalPDF = nil
+        planPDF = nil
+        capturedPDF = nil
         editedPDF = nil
         planIssue = nil
         drawing = floorMaps.drawing(for: scan, edits: nil)
-        guard let originalDrawing = drawing else { return }
         do {
-            originalPDF = try originalDrawing.pdf(for: scan, furnished: furnished)
+            if floorMaps.alignment != nil || floorMaps.alignmentUnavailable {
+                capturedPDF = try floorMaps.drawing(for: scan, edits: nil, captured: true)?.pdf(for: scan, furnished: furnished)
+            }
+            planPDF = try drawing?.pdf(for: scan, furnished: furnished)
             guard let original = scan.floorPlan else { return }
             let edits = PlanEditStore.load(original: original, directory: scan.directory)
             planIssue = edits.problem
@@ -234,11 +247,12 @@ struct UnitFilesView: View {
         do {
             switch operation {
             case let .tour(exporting):
-                let data = try await PropertyTourExport.makeHTML(for: scan)
+                let document = try await PropertyTourExport.makeHTML(for: scan)
+                try document.registration?.requireCurrent()
                 if exporting {
                     let day = scan.date.formatted(.iso8601.year().month().day().dateSeparator(.dash))
-                    exportFile(data, type: .html, name: "Walkthrough-\(day)")
-                } else { preview = Preview(title: "Renter tour", content: .html(data)) }
+                    exportFile(document.data, type: .html, name: "Walkthrough-\(day)", registration: document.registration)
+                } else { preview = Preview(title: "Renter tour", content: .html(document.data)) }
             case let .report(exporting):
                 guard let report = try report() else { refreshReport(); return }
                 let data = InspectionPDF.data(for: report)
@@ -248,8 +262,8 @@ struct UnitFilesView: View {
         } catch { if !Task.isCancelled { issue = error.localizedDescription } }
     }
 
-    private func exportFile(_ data: Data, type: UTType, name: String) {
-        export = GeneratedDocument(data: data, type: type, name: name)
+    private func exportFile(_ data: Data, type: UTType, name: String, registration: RegistrationLocation.Snapshot? = nil) {
+        export = GeneratedDocument(data: data, type: type, name: name, registration: registration)
         exporting = true
     }
 }
@@ -259,13 +273,22 @@ private struct GeneratedDocument: FileDocument {
     let data: Data
     let type: UTType
     let name: String
+    let registration: RegistrationLocation.Snapshot?
 
-    init(data: Data, type: UTType, name: String) { self.data = data; self.type = type; self.name = name }
+    init(data: Data, type: UTType, name: String, registration: RegistrationLocation.Snapshot? = nil) {
+        self.data = data
+        self.type = type
+        self.name = name
+        self.registration = registration
+    }
     init(configuration: ReadConfiguration) throws {
         guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
         self.init(data: data, type: configuration.contentType, name: configuration.file.preferredFilename ?? "Document")
     }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        try registration?.requireCurrent()
+        return FileWrapper(regularFileWithContents: data)
+    }
 }
 
 private struct VisitPDFPreview: UIViewRepresentable {

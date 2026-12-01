@@ -2,10 +2,11 @@ import Foundation
 import simd
 
 enum WallRescanReason: String, Codable, Sendable {
-    case alignmentDisagreement, limitedReturnEvidence
+    case alignmentDisagreement, limitedReturnEvidence, passDisagreement
 
     var explanation: String {
         switch self {
+        case .passDisagreement: "The recorded views and available surface measurements could not confirm a common wall position."
         case .alignmentDisagreement: "The upper wall in the LiDAR mesh follows a different angle from the saved plan."
         case .limitedReturnEvidence: "Little measured mesh follows this short wall at the disputed junction."
         }
@@ -13,6 +14,7 @@ enum WallRescanReason: String, Codable, Sendable {
 
     var guidance: String {
         switch self {
+        case .passDisagreement: "Capture the wall and both corners again from separated positions, overlapping the adjoining walls."
         case .alignmentDisagreement: "Rescan the length of this wall from both directions, with overlapping views of the adjoining wall."
         case .limitedReturnEvidence: "Capture the corner and both adjoining walls together from several heights."
         }
@@ -23,13 +25,42 @@ enum WallRescanReason: String, Codable, Sendable {
 /// identifies a place to revisit. Fitted lines never replace a captured wall or dimension.
 enum WallRescanAnalysis {
     static func flags(for plan: FloorPlan, meshURL: URL) throws -> [String: WallRescanReason] {
+        let walls = try measuredWalls(for: plan, meshURL: meshURL)
+        var flags = [String: WallRescanReason]()
+        for wall in walls where wall.meshLine?.angularConflict == true {
+            flags[wall.id] = .alignmentDisagreement
+            // A scant mesh alone is common behind furniture. Flag a return only if it
+            // bridges this disputed run to another measured, nearly parallel long wall.
+            for point in [wall.start, wall.end] {
+                flagReturn(at: point, from: wall, walls: walls, flags: &flags)
+            }
+        }
+        return flags
+    }
+
+    /// Straight upper surface supported across the run by measured triangle area.
+    /// The original plan defines local (along, normal) axes. A separate set of
+    /// calibrated depth views and the adjoining geometry must validate any edit.
+    struct MeshLine {
+        let intercept, slope, rms: Double
+        let angularConflict: Bool
+        func offset(at u: Double) -> Double { intercept + slope * u }
+    }
+
+    static func meshReferences(for plan: FloorPlan, meshURL: URL) throws -> [String: MeshLine] {
+        var result = [String: MeshLine]()
+        for wall in try measuredWalls(for: plan, meshURL: meshURL, faceLimit: 3_000_000) { result[wall.id] = wall.meshLine }
+        return result
+    }
+
+    private static func measuredWalls(for plan: FloorPlan, meshURL: URL, faceLimit: Int = 2_500_000) throws -> [Wall] {
         try Task.checkCancellation()
         let referenceIDs = plan.referenceIDs
         var walls = [Wall]()
         for (feature, id) in zip(plan.features, referenceIDs) where feature.kind == .wall {
             if let id, let wall = Wall(feature, id: id) { walls.append(wall) }
         }
-        guard !walls.isEmpty else { return [:] }
+        guard !walls.isEmpty else { return [] }
         guard walls.count <= 512 else { throw AnalysisError.limit }
         for feature in plan.features where [.door, .opening, .window].contains(feature.kind) {
             guard let parent = feature.parentIdentifier, let index = walls.firstIndex(where: { $0.identifier == parent }),
@@ -41,20 +72,11 @@ enum WallRescanAnalysis {
             walls[index].openings.append(Aperture(along: min(u, v)...max(u, v), height: min(base, top)...max(base, top)))
         }
         do {
-            try measure(meshURL, walls: &walls)
+            try measure(meshURL, walls: &walls, faceLimit: faceLimit)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return [:]
+            return []
         }
-        var flags = [String: WallRescanReason]()
-        for wall in walls where wall.alignmentDisagrees {
-            flags[wall.id] = .alignmentDisagreement
-            // A scant mesh alone is common behind furniture. Flag a return only if it
-            // bridges this disputed run to another measured, nearly parallel long wall.
-            for point in [wall.start, wall.end] {
-                flagReturn(at: point, from: wall, walls: walls, flags: &flags)
-            }
-        }
-        return flags
+        return walls
     }
 
     private enum AnalysisError: LocalizedError {
@@ -143,8 +165,8 @@ enum WallRescanAnalysis {
             areas[Int(u / 0.25) * 31 + Int((d / 0.015).rounded()) + 15] += area
         }
 
-        var alignmentDisagrees: Bool {
-            guard length >= 2.0 else { return false }
+        var meshLine: MeshLine? {
+            guard length >= 2.0 else { return nil }
             var points = [SIMD2<Double>]()
             for offset in stride(from: 0, to: areas.count, by: 31) {
                 // Take the dominant local surface in each strip. Mesh area weighting
@@ -163,17 +185,18 @@ enum WallRescanAnalysis {
                 if bestArea >= 0.028 { points.append(SIMD2((Double(offset / 31) + 0.5) * 0.25, bestOffset)) }
             }
             guard points.count >= 8, Double(points.count) >= Double(areas.count / 31) * 0.65,
-                  let first = points.first, let last = points.last else { return false }
+                  let first = points.first, let last = points.last else { return nil }
             let span = last.x - first.x
-            guard span >= max(1.75, length * 0.70) else { return false }
+            guard span >= max(1.75, length * 0.70) else { return nil }
             let mean = points.reduce(SIMD2<Double>.zero, +) / Double(points.count)
             let xx = points.reduce(0) { $0 + pow($1.x - mean.x, 2) }
             let xy = points.reduce(0) { $0 + ($1.x - mean.x) * ($1.y - mean.y) }
             let slope = xy / xx
             let rms = sqrt(points.reduce(0) { $0 + pow($1.y - mean.y - slope * ($1.x - mean.x), 2) } / Double(points.count))
-            // Require both meaningful divergence (>14 cm) and a coherent independent
-            // angle (>~3 degrees), with at most 3 cm RMS scatter across the strips.
-            guard abs(slope) >= 0.0524, abs(slope) * span >= 0.14, rms <= 0.03 else { return false }
+            // Angular flags require >14 cm divergence and an angle over 3°. Keep a coherent
+            // parallel face as review evidence only: its distance may just be wall thickness.
+            let angular = abs(slope) >= 0.0524 && abs(slope) * span >= 0.14
+            guard rms <= 0.03, angular || abs(mean.y) >= 0.075 else { return nil }
             // Two real surfaces can appear side by side (e.g. a cabinet in front of a
             // measured wall). The fitted line must dominate away from their intersection.
             var deviatingStrips = 0, observedArea = 0.0, planArea = 0.0
@@ -184,15 +207,17 @@ enum WallRescanAnalysis {
                 planArea += areas[(strip + 13)...(strip + 17)].reduce(0, +)
                 deviatingStrips += 1
             }
-            return deviatingStrips >= 3 && observedArea > 2.5 * planArea
+            guard deviatingStrips >= 3, observedArea > 2.5 * planArea else { return nil }
+            return MeshLine(intercept: mean.y - slope * mean.x, slope: slope, rms: rms, angularConflict: angular)
         }
     }
 
     /// Bounded, streaming face processing. Only the vertex buffer and strip accumulators
     /// survive between faces. The spatial index avoids comparing every face to every wall.
-    private static func measure(_ url: URL, walls: inout [Wall]) throws {
-        let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard fileSize <= 128 * 1024 * 1024 else { throw AnalysisError.limit }
+    private static func measure(_ url: URL, walls: inout [Wall], faceLimit: Int) throws {
+        let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true else { throw AnalysisError.malformed }
+        guard let size = info.fileSize, size <= 128 * 1024 * 1024 else { throw AnalysisError.limit }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         guard data.count <= 128 * 1024 * 1024 else { throw AnalysisError.limit }
         var cells = [SIMD2<Int>: [Int]]()
@@ -220,7 +245,7 @@ enum WallRescanAnalysis {
                     guard let x = fields.float(), let y = fields.float(), let z = fields.float() else { throw AnalysisError.malformed }
                     vertices.append(SIMD3(x, y, z))
                 } else if kind.elementsEqual([102]) {
-                    guard faces < 2_500_000 else { throw AnalysisError.limit }
+                    guard faces < faceLimit else { throw AnalysisError.limit }
                     guard let a = fields.index(vertexCount: vertices.count), let b = fields.index(vertexCount: vertices.count),
                           let c = fields.index(vertexCount: vertices.count), fields.next() == nil,
                           max(a, b, c) < vertices.count else { throw AnalysisError.malformed }

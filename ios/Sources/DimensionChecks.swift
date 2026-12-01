@@ -81,21 +81,33 @@ enum DimensionInputUnit: String, CaseIterable, Identifiable {
 }
 
 struct DimensionCheck: Codable, Equatable, Identifiable {
+    enum Reference: String, Codable {
+        case captured, aligned
+        var title: String { self == .aligned ? "Alignment review" : "Original scan" }
+    }
     var id = UUID()
     let featureID: String
     let featureName: String
     let scanMeters: Double
     let measuredMeters: Double
     let notes: String
+    var reference: Reference? = nil
+
+    var referenceTitle: String { reference?.title ?? "Plan source unrecorded" }
+
+    static func baseline(for feature: DimensionFeature, aligned: Bool, editing: Self?) -> (meters: Double, reference: Reference?) {
+        if let editing, editing.featureID == feature.id { return (editing.scanMeters, editing.reference) }
+        return (feature.scanMeters, aligned ? .aligned : .captured)
+    }
 
     var differenceMeters: Double { measuredMeters - scanMeters }
 
     static func csv(_ checks: [Self]) -> String {
-        let header = "feature_id,feature,unit,scan_length,measured_length,measured_minus_scan,absolute_difference,notes"
+        let header = "feature_id,feature,unit,scan_length,measured_length,measured_minus_scan,absolute_difference,notes,reference_plan"
         let rows = checks.map { check in
             [csvText(check.featureID), csvText(check.featureName), "m", String(check.scanMeters),
              String(check.measuredMeters), String(check.differenceMeters), String(abs(check.differenceMeters)),
-             csvText(check.notes)].joined(separator: ",")
+             csvText(check.notes), check.reference?.rawValue ?? "unrecorded"].joined(separator: ",")
         }
         return ([header] + rows).joined(separator: "\r\n") + "\r\n"
     }
@@ -151,6 +163,8 @@ struct DimensionChecksView: View {
     let scan: SavedScan
     private let features: [DimensionFeature]
     private let editedFeatures: [DimensionFeature]?
+    private let uncertainWalls: Set<String>
+    private let aligned: Bool
     private let drawingAngle: CGFloat
 
     @Environment(\.locale) private var locale
@@ -167,10 +181,13 @@ struct DimensionChecksView: View {
     @State private var exporting = false
     @FocusState private var focusedField: InputField?
 
-    init(scan: SavedScan, initialFeatureID: String? = nil, measuredPlan: FloorPlan? = nil, editedPlan: FloorPlan? = nil) {
+    init(scan: SavedScan, initialFeatureID: String? = nil, measuredPlan: FloorPlan? = nil, editedPlan: FloorPlan? = nil,
+         uncertainWalls: Set<String> = [], aligned: Bool = false) {
+        self.uncertainWalls = uncertainWalls
+        self.aligned = aligned
         editedFeatures = editedPlan.map { DimensionFeature.choices(in: $0) }
         self.scan = scan
-        let original = measuredPlan ?? scan.floorPlan
+        let original = aligned ? measuredPlan : measuredPlan ?? scan.floorPlan
         let choices = DimensionFeature.choices(in: original)
         features = choices
         drawingAngle = original?.roomGeometry.drawingAngle ?? 0
@@ -269,7 +286,11 @@ struct DimensionChecksView: View {
             if let feature {
                 DimensionMap(features: features, selected: feature, angle: drawingAngle)
                     .frame(height: 150)
-                LabeledContent("Original scan estimate", value: metersLabel(feature.scanMeters))
+                if uncertainWalls.contains(feature.id) {
+                    Label("Flagged for rescan. Verify this estimate with a tape or laser.", systemImage: "viewfinder").font(.footnote)
+                }
+                let baseline = DimensionCheck.baseline(for: feature, aligned: aligned, editing: editing)
+                LabeledContent(baseline.reference?.title ?? "Saved estimate · plan source unrecorded", value: metersLabel(baseline.meters))
                 if let editedFeatures {
                     let edited = editedFeatures.first { $0.id == feature.id }
                     LabeledContent("Edited plan", value: edited.map { metersLabel($0.scanMeters) } ?? "Hidden")
@@ -296,7 +317,7 @@ struct DimensionChecksView: View {
                     .keyboardType(.decimalPad).focused($focusedField, equals: .distance)
             }
             if let feature, let measured {
-                let difference = measured - feature.scanMeters
+                let difference = measured - DimensionCheck.baseline(for: feature, aligned: aligned, editing: editing).meters
                 LabeledContent("Measured − scan", value: metersLabel(difference, signed: true))
                 LabeledContent("Absolute difference", value: metersLabel(abs(difference)))
             } else if !primary.isEmpty || (unit == .feetAndInches && !inches.isEmpty) {
@@ -306,9 +327,10 @@ struct DimensionChecksView: View {
                 .lineLimit(2...5).focused($focusedField, equals: .notes)
             Button(editing == nil ? "Save check" : "Save changes") {
                 guard let feature, let measured else { return }
+                let baseline = DimensionCheck.baseline(for: feature, aligned: aligned, editing: editing)
                 let check = DimensionCheck(id: editing?.id ?? UUID(), featureID: feature.id,
-                                           featureName: feature.name, scanMeters: feature.scanMeters,
-                                           measuredMeters: measured, notes: notes)
+                                           featureName: feature.name, scanMeters: baseline.meters,
+                                           measuredMeters: measured, notes: notes, reference: baseline.reference)
                 save(previous: editing, replacement: check)
             }
             .disabled(feature == nil || measured == nil)
@@ -319,7 +341,7 @@ struct DimensionChecksView: View {
     private func savedRow(_ check: DimensionCheck) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(check.featureName).foregroundStyle(.primary)
-            Text("Measured \(metersLabel(check.measuredMeters)) · Scan \(metersLabel(check.scanMeters))")
+            Text("Measured \(metersLabel(check.measuredMeters)) · \(check.referenceTitle) \(metersLabel(check.scanMeters))")
             Text("Measured − scan \(metersLabel(check.differenceMeters, signed: true)) · Absolute \(metersLabel(abs(check.differenceMeters)))")
             if !check.notes.isEmpty { Text(check.notes) }
         }

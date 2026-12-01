@@ -5,6 +5,7 @@ import PDFKit
 struct EditedPlanExportRegression {
     @MainActor
     static func main() throws {
+        try verifyDimensionReferences()
         try verify(Data("""
         {
           "id": "C2C4C400-0000-4000-8000-000000000000",
@@ -23,7 +24,7 @@ struct EditedPlanExportRegression {
           }
         }
         """.utf8))
-        print("PASS edited export, captured export and audit, stable IDs, and revision cache")
+        print("PASS edited export, captured export and audit, stable IDs, revision cache, and saved dimension references")
 
         let arguments = CommandLine.arguments.dropFirst()
         try require(arguments.count <= 1, "Provide at most one path to a private Scan.json copy")
@@ -34,6 +35,40 @@ struct EditedPlanExportRegression {
             try require(Data(contentsOf: input) == bytes, "Fixture scan changed")
             print("PASS the same regression with a real saved scan")
         }
+    }
+
+    private static func verifyDimensionReferences() throws {
+        let legacy = try JSONDecoder().decode(DimensionCheck.self, from: Data("""
+        {"id":"C2C4C400-0000-4000-8000-000000000001","featureID":"W1","featureName":"Wall W1",
+         "scanMeters":3.0,"measuredMeters":3.05,"notes":"Original check"}
+        """.utf8))
+        let first = DimensionFeature(id: "W1", name: "Wall W1", scanMeters: 3.45, outline: [], isWall: true)
+        let second = DimensionFeature(id: "W2", name: "Wall W2", scanMeters: 4.12, outline: [], isWall: true)
+        let old = DimensionCheck.baseline(for: first, aligned: true, editing: legacy)
+        try require(legacy.reference == nil && old.reference == nil && old.meters == 3,
+                    "Editing a legacy check reassigned its saved measurement or plan source")
+
+        let captured = DimensionCheck.baseline(for: first, aligned: false, editing: nil)
+        let aligned = DimensionCheck.baseline(for: second, aligned: true, editing: legacy)
+        try require(captured.meters == first.scanMeters && captured.reference == .captured &&
+                    aligned.meters == second.scanMeters && aligned.reference == .aligned,
+                    "New checks and changed features should use the active plan")
+        let recorded = [
+            legacy,
+            DimensionCheck(featureID: first.id, featureName: first.name, scanMeters: captured.meters,
+                           measuredMeters: 3.5, notes: "", reference: captured.reference),
+            DimensionCheck(featureID: second.id, featureName: second.name, scanMeters: aligned.meters,
+                           measuredMeters: 4.2, notes: "", reference: aligned.reference)
+        ]
+        let edited = DimensionCheck.baseline(for: second, aligned: false, editing: recorded[2])
+        try require(edited.reference == .aligned && edited.meters == recorded[2].scanMeters,
+                    "Editing the same check from the original plan changed its provenance")
+        try require(try JSONDecoder().decode([DimensionCheck].self, from: JSONEncoder().encode(recorded)) == recorded,
+                    "Saving checks discarded plan source or lengths")
+        let csv = DimensionCheck.csv(recorded).components(separatedBy: "\r\n")
+        try require(csv.count == 5 && csv[0].hasSuffix(",reference_plan") && csv[1].hasSuffix(",unrecorded") &&
+                    csv[2].hasSuffix(",captured") && csv[3].hasSuffix(",aligned"),
+                    "CSV did not preserve the saved plan reference for each row")
     }
 
     @MainActor

@@ -130,7 +130,7 @@ private struct ScanLibrary: View {
                   scan.triangles > 0, scanner.state == .ready else { return }
             handledRebuildRequest = true
             propertyPath = [id]
-            scanner.photoProcessing.start(scan, improveCoverage: true)
+            scanner.photoProcessing.start(scan)
         }
         .alert("Scan unavailable", isPresented: Binding(
             get: { scanner.errorMessage != nil }, set: { if !$0 { scanner.errorMessage = nil } }
@@ -241,7 +241,7 @@ private struct ScanLibrary: View {
                     }.accessibilityLabel("\(scanner.pairsWritten) photos saved. Show capture details")
                 }
                 if let issue = scanner.recordingIssue { Text(issue).font(.caption).foregroundStyle(.orange) }
-                if let guidance = trackingGuidance {
+                if let guidance = trackingGuidance ?? scanner.registrationGuidance {
                     Label(guidance, systemImage: "viewfinder").font(.subheadline.bold()).accessibilityLabel(guidance)
                 } else {
                     Text(scanner.instruction).font(.subheadline)
@@ -403,14 +403,17 @@ struct ScanDetail: View {
     @State private var edits: PlanEditSnapshot?
     @State private var measurement: DimensionFeature?
     @State private var editingPlan = false
-    @State private var showOriginal = false
+    private enum PlanVersion { case current, aligned, captured }
+    @State private var planVersion = PlanVersion.current
     @State private var expandedModel = false
     @State private var floorMaps = SavedFloorMaps()
+    @State private var hasLoadedMaps = false
     @State private var drawing: SavedPlanDrawing?
+    @State private var measuredDrawing: SavedPlanDrawing?
     @State private var selectedLevel = 0
 
-    private var showingEdits: Bool { edits?.hasEdits == true && !showOriginal }
-    private var displayedPlan: FloorPlan? { drawing?.plan ?? (showingEdits ? edits?.effectivePlan : scan.floorPlan) }
+    private var showingEdits: Bool { edits?.hasEdits == true && planVersion == .current }
+    private var displayedPlan: FloorPlan? { drawing?.plan }
     private var levelPage: StoreyPlanPage? { drawing?.pages.first { $0.index == selectedLevel } ?? drawing?.pages.first }
     private var visiblePlan: FloorPlan? { levelPage?.plan ?? displayedPlan }
 
@@ -423,6 +426,8 @@ struct ScanDetail: View {
         let texturedAreaFraction: Double?
         let availableKeyframes: Int?
         let embeddedTextures: Int?
+        let depthSupportedTriangles: Int?
+        let suppressedTriangles: Int?
     }
 
     init(scan: SavedScan, processing: PhotoProcessing, preferredPlan: Bool = false) {
@@ -436,24 +441,58 @@ struct ScanDetail: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if scan.hasRecording { processingStatus }
+                if let alignment = floorMaps.alignment {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Pass alignment").font(.headline)
+                        Text("Confirmed jumps: \(alignment.confirmedJumps) · Conflicting return views: \(alignment.conflictingReturns)")
+                        if alignment.allFramesExcluded { Text("Camera poses could not be verified. Recorded photos are available below.") }
+                        if let total = alignment.reviewedFrameCount { Text("Camera frames retained: \(total - alignment.excludedFrames) of \(total)") }
+                        Text("Camera frames realigned: \(alignment.correctedFrames) · Excluded: \(alignment.excludedFrames)")
+                        if let returns = alignment.heldReturns, !returns.isEmpty {
+                            DisclosureGroup("Frames excluded on return visits") {
+                                ForEach(returns.indices, id: \.self) { index in
+                                    let observation = returns[index]
+                                    let separation = observation.separationSeconds.map { ", \($0.formatted(.number.precision(.fractionLength(0)))) seconds apart" } ?? ""
+                                    Text("Views \(observation.earlierFrame) and \(observation.laterFrame)\(separation). Excluded frames: \(observation.heldFrames.map(String.init).joined(separator: ", ")).")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                        Text("Walls adjusted: \(alignment.correctedWalls.count) · Flagged for rescan: \(alignment.uncertainWalls.count)")
+                        if let unseen = alignment.insufficientlyObservedWalls, !unseen.isEmpty {
+                            DisclosureGroup("Limited repeat coverage (\(unseen.count) walls)") {
+                                Text(unseen.joined(separator: ", ")).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        if let flagged = alignment.excludedPassWalls, !flagged.isEmpty {
+                            Text("An excluded pass may overlap \(flagged.joined(separator: ", ")). Rescan these walls to place them reliably.")
+                        }
+                    }.font(.footnote)
+                }
+                if let issue = floorMaps.issue { Text(issue).font(.footnote) }
                 if displayedPlan != nil || hasPhotoModel || (mode == .plan && SavedFloorMaps.hasStoredPlan(for: scan)) {
                     savedViewer
                 } else if scan.triangles > 0 {
-                    NavigationLink("View measured geometry") { SavedMeshView(url: scan.meshURL) }
+                    NavigationLink("View original LiDAR mesh") { SavedMeshView(url: scan.meshURL).navigationTitle(SavedMeshView.title) }
+                    Text(SavedMeshView.detail).font(.footnote).foregroundStyle(.secondary)
                 }
                 if mode == .plan, displayedPlan != nil {
-                    WallRescanGuide(review: floorMaps.walls, flags: floorMaps.walls.flags(in: visiblePlan, original: scan.floorPlan),
-                                    visibleInVersion: drawing?.flags.count)
-                    if drawing != nil, let issue = floorMaps.issue { Text(issue).font(.footnote) }
+                    let flags = drawing?.flags ?? [:]
+                    let visibleIDs = Set(visiblePlan?.referenceIDs.compactMap { $0 } ?? [])
+                    WallRescanGuide(review: floorMaps.alignment != nil && planVersion != .captured ? .reviewed(flags) : floorMaps.walls,
+                                    flags: flags.filter { visibleIDs.contains($0.key) }, visibleInVersion: flags.count)
                 }
-                if scan.floorPlan != nil && (mode == .plan || mode == .room) {
-                    if edits?.hasEdits == true {
-                        Picker("Floor plan version", selection: $showOriginal) {
-                            Text("Edited plan").tag(false)
-                            Text("Original scan").tag(true)
+                if SavedFloorMaps.hasStoredPlan(for: scan) && (mode == .plan || mode == .room) {
+                    if edits?.hasEdits == true || floorMaps.alignment != nil || floorMaps.alignmentUnavailable {
+                        Picker("Floor plan version", selection: $planVersion) {
+                            Text(edits?.hasEdits == true ? "Edited" : "Alignment review").tag(PlanVersion.current)
+                            if edits?.hasEdits == true && floorMaps.alignment != nil { Text("Alignment review").tag(PlanVersion.aligned) }
+                            Text("Original scan").tag(PlanVersion.captured)
                         }.pickerStyle(.segmented)
                     }
-                    Button("Edit floor plan", systemImage: "pencil.and.ruler") { editingPlan = true }
+                    if scan.floorPlan != nil {
+                        Button("Edit floor plan", systemImage: "pencil.and.ruler") { editingPlan = true }
+                    }
                     if let problem = edits?.problem { Text(problem).font(.caption).foregroundStyle(.secondary) }
                 }
                 if mode == .plan, visiblePlan?.features.contains(where: { $0.kind == .object }) == true {
@@ -465,8 +504,9 @@ struct ScanDetail: View {
                 NavigationLink { SavedPropertyView(scanDirectory: scan.directory) } label: {
                     Label("Property details", systemImage: "building.2")
                 }
-                if displayedPlan != nil {
-                    NavigationLink { DimensionChecksView(scan: scan, measuredPlan: floorMaps.snapshot?.plan, editedPlan: edits?.hasEdits == true ? edits?.effectivePlan : nil) } label: {
+                if let measuredDrawing {
+                    NavigationLink { DimensionChecksView(scan: scan, measuredPlan: measuredDrawing.plan, editedPlan: showingEdits ? edits?.effectivePlan : nil,
+                                                         uncertainWalls: Set(measuredDrawing.flags.keys), aligned: measuredDrawing.aligned) } label: {
                         Label("Verify floor plan dimensions", systemImage: "ruler")
                     }
                 }
@@ -483,6 +523,10 @@ struct ScanDetail: View {
                     Button { Task { await exportRecording() } } label: {
                         Label(exportingRaw ? "Preparing recording…" : "Export source recording (ZIP)", systemImage: "archivebox")
                     }.disabled(exportingRaw)
+                    if floorMaps.alignment != nil {
+                        Text("The ZIP contains the original frames and camera poses, including any frames excluded from the alignment review.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if let rawExportIssue { Text(rawExportIssue).font(.caption).foregroundStyle(.secondary) }
                 }
                 if FileManager.default.fileExists(atPath: scan.diagnosticsURL.path) {
@@ -499,31 +543,37 @@ struct ScanDetail: View {
             preparePDF()
             readPhotoReport()
         }
-        .task(id: scan.id) {
+        .task(id: "\(scan.id)-\(processing.revision)") {
             if let maps = try? await SavedFloorMaps.load(for: scan), !Task.isCancelled {
                 floorMaps = maps
                 preparePDF()
+                readPhotoReport()
+                if !hasLoadedMaps, mode == .room, hasPhotoModel { mode = .photo }
+                hasLoadedMaps = true
             }
         }
         .onChange(of: showFurniture) { _, _ in preparePDF() }
-        .onChange(of: showOriginal) { _, _ in preparePDF() }
+        .onChange(of: planVersion) { _, _ in preparePDF() }
         .onChange(of: processing.revision) { _, _ in
             readPhotoReport()
             if hasPhotoModel && displayedPlan == nil { mode = .photo }
+            else if !hasPhotoModel && mode == .photo { mode = SavedFloorMaps.hasStoredPlan(for: scan) ? .plan : .room }
         }
         .sheet(item: $rawExport) { archive in ScanArchiveShare(archive: archive) }
         .sheet(item: $measurement) { selected in
-            NavigationStack {
-                DimensionChecksView(scan: scan, initialFeatureID: selected.id, measuredPlan: floorMaps.snapshot?.plan,
-                                    editedPlan: edits?.hasEdits == true ? edits?.effectivePlan : nil)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { measurement = nil } } }
+            if let measuredDrawing {
+                NavigationStack {
+                    DimensionChecksView(scan: scan, initialFeatureID: selected.id, measuredPlan: measuredDrawing.plan, editedPlan: showingEdits ? edits?.effectivePlan : nil,
+                                        uncertainWalls: Set(measuredDrawing.flags.keys), aligned: measuredDrawing.aligned)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { measurement = nil } } }
+                }
             }
         }
         .sheet(isPresented: $editingPlan) {
             if let original = scan.floorPlan {
                 PlanEditor(original: original, directory: scan.directory) { updated in
                     edits = updated
-                    showOriginal = false
+                    planVersion = .current
                     preparePDF()
                 }
             }
@@ -560,7 +610,7 @@ struct ScanDetail: View {
                 else if let plan = visiblePlan, let drawing {
                     FloorDrawing(plan: plan, showFurniture: showFurniture, rescanWallIDs: Set(drawing.flags.keys),
                                  stairs: levelPage?.stairs ?? [], mapFrame: levelPage?.frame) { id in
-                        measurement = DimensionFeature.choices(in: floorMaps.snapshot?.plan ?? scan.floorPlan).first { $0.id == id }
+                        measurement = DimensionFeature.choices(in: measuredDrawing?.plan).first { $0.id == id }
                     }
                 } else {
                     ContentUnavailableView("Floor plan unavailable", systemImage: "ruler",
@@ -584,28 +634,17 @@ struct ScanDetail: View {
         if processing.activeID == scan.id {
             ProgressView(value: processing.fraction) { Text(processing.stage) }
             Button("Pause processing") { processing.pause() }.font(.callout)
-        } else if scan.canRebuildPhotoMesh {
-            Text("This scan saved colored depth points. You can build Photo 3D from the original recording.")
-                .font(.callout)
-            if let status = processing.savedStatus(scan), status.phase == "failed", let detail = status.detail {
-                Text(detail).font(.caption).foregroundStyle(.secondary)
-            }
-            Button("Build Photo 3D from saved scan") { processing.start(scan) }.disabled(processing.activeID != nil)
-        } else if !FileManager.default.fileExists(atPath: scan.photoOutput.path) {
-            if let issue = processing.savedStatus(scan)?.detail { Text(issue).font(.callout).foregroundStyle(.secondary) }
-            Button("Process saved recording") { processing.start(scan) }.disabled(processing.activeID != nil)
         } else {
-            if hasPhotoModel, scan.triangles > 0, (photoReport?.compilerVersion ?? 1) < 4 {
-                Button("Rebuild Photo 3D with more views") { processing.start(scan, improveCoverage: true) }
+            let status = processing.savedStatus(scan)
+            if floorMaps.alignment?.allFramesExcluded != true && (floorMaps.alignment == nil || photoReport?.compilerVersion != RoomPhotoCompiler.version || status?.phase == "failed") {
+                Button(floorMaps.alignment == nil ? "Check and repair alignment" : "Resume photo processing") { processing.start(scan) }
                     .disabled(processing.activeID != nil)
             }
-            if let status = processing.savedStatus(scan) {
-                switch status.phase {
-                case "completed":
-                    Text("Processed on this iPhone in \(Int(status.elapsedSeconds.rounded())) seconds.").font(.caption).foregroundStyle(.secondary)
-                case "failed", "paused":
+            if let status {
+                if status.phase == "completed" {
+                    Text("Processed in \(Int(status.elapsedSeconds.rounded())) seconds.").font(.caption).foregroundStyle(.secondary)
+                } else if status.phase == "failed" || status.phase == "paused" {
                     Text(status.detail ?? status.stage).font(.caption).foregroundStyle(.secondary)
-                default: EmptyView()
                 }
             }
         }
@@ -622,13 +661,20 @@ struct ScanDetail: View {
                     Text("Photos cover \(area.formatted(.percent.precision(.fractionLength(1)))) of the measured surface area.")
                         .font(.callout)
                 }
-                Text("\(report.texturedTriangles.formatted()) of \(report.meshTriangles.formatted()) triangles have photo coverage. Uncovered surfaces appear gray.")
-                    .font(.caption).foregroundStyle(.secondary)
+                if let supported = report.depthSupportedTriangles, let suppressed = report.suppressedTriangles {
+                    Text("Kept \(supported.formatted()) triangles supported by retained depth views. Omitted \(suppressed.formatted()) without enough support.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("\(report.texturedTriangles.formatted()) of \(report.meshTriangles.formatted()) triangles have photo coverage. Uncovered surfaces appear gray.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
+            if !hasPhotoModel && report.pointCount > 0 { Text("Depth points are available to export. This scan did not produce a textured mesh.").font(.caption) }
             Text("\(report.pointCount.formatted()) colored depth points from \(report.usableKeyframes) views.")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        NavigationLink { PropertyTourView(scan: scan, displayedPlan: displayedPlan) } label: {
+        NavigationLink { PropertyTourView(scan: scan, displayedPlan: planVersion == .captured && floorMaps.alignment != nil ? nil : displayedPlan,
+                                          includeManualEdits: planVersion == .current) } label: {
             Label("Open walkthrough tour", systemImage: "figure.walk")
         }
         NavigationLink { RecordedPhotosView(raw: scan.rawURL) } label: {
@@ -660,7 +706,8 @@ struct ScanDetail: View {
     }
 
     private func preparePDF() {
-        drawing = floorMaps.drawing(for: scan, edits: showingEdits ? edits : nil)
+        measuredDrawing = floorMaps.drawing(for: scan, edits: nil, captured: planVersion == .captured)
+        drawing = showingEdits ? floorMaps.drawing(for: scan, edits: edits) : measuredDrawing
         if let pages = drawing?.pages, !pages.contains(where: { $0.index == selectedLevel }) { selectedLevel = pages.first?.index ?? 0 }
         do {
             pdfURL = try drawing?.pdf(for: scan, furnished: showFurniture)

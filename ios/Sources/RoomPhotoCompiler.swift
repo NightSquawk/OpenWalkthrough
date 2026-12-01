@@ -4,9 +4,12 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// Reprojects native, unrotated camera photos onto the measured mesh in ARKit world meters.
-/// The GLB crops each embedded photo to its assigned surfaces and keeps uncovered faces gray.
+/// The GLB crops each embedded photo to its assigned surfaces. After pose repair, even gray
+/// triangles need independent depth support because the fused OBJ has no per-pass lineage.
 /// The point cloud uses the very same calibration and contains measured depth samples only.
 nonisolated enum RoomPhotoCompiler {
+    static let version = 6
+
     private enum Limits {
         static let keyframes = 256
         static let coverageCandidates = 4_096
@@ -20,6 +23,9 @@ nonisolated enum RoomPhotoCompiler {
         static let photoBytes = 16 * 1024 * 1024
         static let nativeDimension = 8192
         static let depthDimension = 512
+        // Cap the extra raster work per selected camera. A face that exceeds the remaining
+        // budget needs verification in another view before it can enter the GLB.
+        static let supportCellsPerFrame = 4_000_000
         static let textureDimension = 1920
         static let sourceDecodeDimension = 3072
         static let colorSampleDimension = 1024
@@ -148,7 +154,7 @@ nonisolated enum RoomPhotoCompiler {
         let confidence: Data?
         let peopleAtDepthResolution: Data?
 
-        init(record k: RGBDKeyframe, raw: URL) throws {
+        init(record k: RGBDKeyframe, raw: URL, conservativeMask: Bool = false) throws {
             record = k
             camera = try Camera(k)
             let samples = k.depthWidth * k.depthHeight
@@ -167,12 +173,32 @@ nonisolated enum RoomPhotoCompiler {
                       (1...2048).contains(w), (1...2048).contains(h) else { throw Failure.invalidFile }
                 let mask = try read(rawFile(file, in: raw), limit: w * h)
                 guard mask.count == w * h else { throw Failure.invalidFile }
+                if w == k.depthWidth, h == k.depthHeight {
+                    peopleAtDepthResolution = mask
+                    return
+                }
                 var aligned = Data(count: samples)
                 for row in 0..<k.depthHeight {
                     let maskRow = ((2 * row + 1) * h) / (2 * k.depthHeight)
+                    let firstRow = row * h / k.depthHeight
+                    let endRow = ((row + 1) * h + k.depthHeight - 1) / k.depthHeight
                     for col in 0..<k.depthWidth {
-                        let maskCol = ((2 * col + 1) * w) / (2 * k.depthWidth)
-                        aligned[row * k.depthWidth + col] = mask[maskRow * w + maskCol]
+                        let index = row * k.depthWidth + col
+                        if conservativeMask {
+                            // A thin masked region can miss the center of a depth cell.
+                            let firstCol = col * w / k.depthWidth
+                            let endCol = ((col + 1) * w + k.depthWidth - 1) / k.depthWidth
+                            for y in firstRow..<endRow {
+                                let cells = (y * w + firstCol)..<(y * w + endCol)
+                                if mask[cells].contains(where: { $0 != 0 }) {
+                                    aligned[index] = 1
+                                    break
+                                }
+                            }
+                        } else {
+                            let maskCol = ((2 * col + 1) * w) / (2 * k.depthWidth)
+                            aligned[index] = mask[maskRow * w + maskCol]
+                        }
                     }
                 }
                 peopleAtDepthResolution = aligned
@@ -211,8 +237,9 @@ nonisolated enum RoomPhotoCompiler {
     }
 
     private struct Summary: Encodable {
-        let compilerVersion = 4
+        let compilerVersion = RoomPhotoCompiler.version
         let availableKeyframes: Int
+        var admittedKeyframes: Int?
         var selectedKeyframes = 0
         var coverageCandidateKeyframes = 0
         var usableKeyframes = 0
@@ -222,6 +249,9 @@ nonisolated enum RoomPhotoCompiler {
         var meshVertices = 0
         var meshTriangles = 0
         var rejectedMeshFaces = 0
+        var depthSupportedTriangles: Int?
+        var suppressedTriangles: Int?
+        var supportBudgetLimitedFrames: Int?
         var texturedTriangles = 0
         var untexturedTriangles = 0
         var texturedAreaFraction: Double = 0
@@ -237,6 +267,7 @@ nonisolated enum RoomPhotoCompiler {
         let limits: [String: Int] = [
             "keyframes": Limits.keyframes, "meshBytes": Limits.meshBytes,
             "coverageCandidates": Limits.coverageCandidates, "coverageSamples": Limits.coverageSamples,
+            "supportCellsPerFrame": Limits.supportCellsPerFrame,
             "meshVertices": Limits.vertices, "meshTriangles": Limits.faces,
             "meshTrianglesPerPrimitive": Limits.facesPerPrimitive,
             "jpegBytes": Limits.photoBytes, "nativeImageMaxDimension": Limits.nativeDimension,
@@ -249,15 +280,34 @@ nonisolated enum RoomPhotoCompiler {
     }
 
     static func compile(
-        raw: URL, mesh: URL, output: URL, progress: @escaping @Sendable (Double, String) -> Void
+        raw: URL, mesh: URL, output: URL, admit: ((RGBDKeyframe) -> RGBDKeyframe?)? = nil,
+        requireDepthSupport: Bool = false,
+        progress: @escaping @Sendable (Double, String) -> Void
     ) throws {
         let start = ProcessInfo.processInfo.systemUptime
-        let files = try FileManager.default.contentsOfDirectory(at: raw, includingPropertiesForKeys: nil)
+        let allFiles = try FileManager.default.contentsOfDirectory(at: raw, includingPropertiesForKeys: nil)
             .filter { url in
                 let stem = url.deletingPathExtension().lastPathComponent
                 return url.pathExtension == "json" && !stem.isEmpty && stem.utf8.allSatisfy { (48...57).contains($0) }
             }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        var summary = Summary(availableKeyframes: files.count)
+        var summary = Summary(availableKeyframes: allFiles.count)
+        // Exclude unknown coordinate epochs before sampling, so they cannot displace admitted views.
+        var accepted = [URL: RGBDKeyframe]()
+        if let admit {
+            for url in allFiles {
+                try Task.checkCancellation()
+                guard let record = try? JSONDecoder().decode(RGBDKeyframe.self, from: read(url, limit: 64 * 1024)),
+                      Int(url.deletingPathExtension().lastPathComponent) == record.id,
+                      let admitted = admit(record) else { continue }
+                accepted[url] = admitted
+            }
+        }
+        let files = admit == nil ? allFiles : allFiles.filter { accepted[$0] != nil }
+        summary.admittedKeyframes = files.count
+        func frameFor(_ url: URL) throws -> Frame {
+            let record = try accepted[url] ?? JSONDecoder().decode(RGBDKeyframe.self, from: read(url, limit: 64 * 1024))
+            return try Frame(record: record, raw: raw, conservativeMask: requireDepthSupport)
+        }
         let working = output.appendingPathComponent(".work-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: working, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: working) }
@@ -275,11 +325,13 @@ nonisolated enum RoomPhotoCompiler {
         summary.meshVertices = geometry.vertices.count
         summary.meshTriangles = geometry.faces.count
         summary.rejectedMeshFaces = geometry.rejectedFaces
-        let candidates = try coverageCandidates(files, mesh: geometry, raw: raw, progress: progress)
+        let candidates = try coverageCandidates(files, mesh: geometry, load: frameFor, progress: progress)
         let selectionCount = min(Limits.keyframes, candidates.count)
         summary.selectedKeyframes = selectionCount
         summary.coverageCandidateKeyframes = candidates.first?.coverage.isEmpty == false ? candidates.count : 0
         var assignments = Array(repeating: Assignment(), count: geometry.faces.count)
+        var supported = Array(repeating: false, count: requireDepthSupport ? geometry.faces.count : 0)
+        var budgetLimitedFrames = 0
         var textureSources = Array<TextureSource?>(repeating: nil, count: selectionCount)
         var unselected = Array(candidates.indices)
         var covered = Array(repeating: UInt64(0), count: candidates.first?.coverage.count ?? 0)
@@ -302,14 +354,21 @@ nonisolated enum RoomPhotoCompiler {
             let cloud: (data: Data, count: Int)
             do {
                 cloud = try autoreleasepool {
-                    let frame = try loadFrame(candidate.metadata, raw: raw)
+                    let frame = try frameFor(candidate.metadata)
+                    let projected = geometry.vertices.map { frame.camera.project($0) }
+                    // A usable depth map can verify gray geometry even when its JPEG cannot be decoded.
+                    var verified: [Bool] = []
+                    if requireDepthSupport && !geometry.faces.isEmpty {
+                        verified = try verifyFaces(geometry, projected: projected, frame: frame, supported: &supported,
+                                                   budgetLimitedFrames: &budgetLimitedFrames)
+                    }
                     let source = try TextureSource(frame: frame, raw: raw)
                     let photo = try source.image(maxDimension: Limits.colorSampleDimension)
                     let cloud = try pointRecords(frame: frame, photo: photo, budget: pointBudget)
                     if !geometry.faces.isEmpty {
                         let quality = try imageQuality(photo)
-                        try assignFaces(geometry, frame: frame, index: Int32(index),
-                                        imageQuality: quality, assignments: &assignments)
+                        try assignFaces(geometry, projectedVertices: projected, verified: verified, frame: frame,
+                                        index: Int32(index), imageQuality: quality, assignments: &assignments)
                         textureSources[index] = source
                     }
                     if frame.confidence == nil { summary.framesWithoutConfidence += 1 }
@@ -338,15 +397,22 @@ nonisolated enum RoomPhotoCompiler {
         }
         try points.close()
         try Task.checkCancellation()
-        summary.untexturedTriangles = geometry.faces.count
+        let retained = requireDepthSupport ? supported.lazy.filter { $0 }.count : geometry.faces.count
+        if requireDepthSupport {
+            summary.depthSupportedTriangles = retained
+            summary.suppressedTriangles = geometry.faces.count - retained
+            summary.supportBudgetLimitedFrames = budgetLimitedFrames
+        } else {
+            summary.untexturedTriangles = geometry.faces.count
+        }
         if assignments.contains(where: { $0.frame >= 0 }) {
             progress(0.81, "Reducing seams between photos")
             summary.seamAdjustedTriangles = try reduceSeams(geometry, assignments: &assignments)
             progress(0.82, "Writing textured room model")
-            let counts = try writeGLB(geometry, assignments: assignments, sources: textureSources, working: working,
-                                      output: output.appendingPathComponent("Room.glb"))
+            let counts = try writeGLB(geometry, assignments: assignments, supported: supported, sources: textureSources,
+                                      working: working, output: output.appendingPathComponent("Room.glb"))
             summary.texturedTriangles = counts.textured
-            summary.untexturedTriangles = geometry.faces.count - counts.textured
+            summary.untexturedTriangles = retained - counts.textured
             summary.embeddedTextures = counts.frameIDs.count
             summary.embeddedFrameIDs = counts.frameIDs
             summary.embeddedTexturePixels = counts.texturePixels
@@ -360,6 +426,13 @@ nonisolated enum RoomPhotoCompiler {
             try writePLY(count: summary.pointCount, body: pointBody, output: output.appendingPathComponent("Depth.ply"))
             summary.outputs.append("Depth.ply")
         }
+        if requireDepthSupport {
+            // A retry into a reused output directory must not expose an earlier, unfiltered artifact.
+            for name in ["Room.glb", "Depth.ply"] where !summary.outputs.contains(name) {
+                let stale = output.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: stale.path) { try FileManager.default.removeItem(at: stale) }
+            }
+        }
         summary.elapsedSeconds = ProcessInfo.processInfo.systemUptime - start
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -371,11 +444,6 @@ nonisolated enum RoomPhotoCompiler {
     private static func evenlySpaced(_ files: [URL], limit: Int) -> [URL] {
         guard files.count > limit else { return files }
         return (0..<limit).map { files[$0 * (files.count - 1) / (limit - 1)] }
-    }
-
-    private static func loadFrame(_ metadata: URL, raw: URL) throws -> Frame {
-        let record = try JSONDecoder().decode(RGBDKeyframe.self, from: read(metadata, limit: 64 * 1024))
-        return try Frame(record: record, raw: raw)
     }
 
     private static func sampleMesh(_ mesh: Mesh) throws -> [CoverageSample] {
@@ -399,7 +467,7 @@ nonisolated enum RoomPhotoCompiler {
     }
 
     private static func coverageCandidates(
-        _ files: [URL], mesh: Mesh, raw: URL, progress: @escaping @Sendable (Double, String) -> Void
+        _ files: [URL], mesh: Mesh, load: (URL) throws -> Frame, progress: @escaping @Sendable (Double, String) -> Void
     ) throws -> [CoverageCandidate] {
         guard files.count > Limits.keyframes, !mesh.faces.isEmpty else {
             return evenlySpaced(files, limit: Limits.keyframes).map { CoverageCandidate(metadata: $0, camera: nil, coverage: []) }
@@ -416,7 +484,7 @@ nonisolated enum RoomPhotoCompiler {
             // Keep only one packed coverage mask per frame. No image decoding in this pass.
             return autoreleasepool {
                 var coverage = Array(repeating: UInt64(0), count: (samples.count + 63) / 64)
-                let frame = try? loadFrame(metadata, raw: raw)
+                let frame = try? load(metadata)
                 if let frame {
                     for (i, sample) in samples.enumerated() {
                         let a = frame.camera.project(sample.a)
@@ -546,13 +614,84 @@ nonisolated enum RoomPhotoCompiler {
         return Double(sqrt(dot(normal, normal))) * 0.5
     }
 
-    private static func assignFaces(
-        _ mesh: Mesh, frame: Frame, index: Int32, imageQuality: Float, assignments: inout [Assignment]
-    ) throws {
-        // Shared OBJ vertices only need one projection per frame.
-        let projectedVertices = mesh.vertices.map { frame.camera.project($0) }
+    /// Test a whole face in a single admitted view. Disjoint observations on opposite sides of
+    /// a depth discontinuity must not jointly authorize a triangle spanning the gap.
+    private static func verifyFaces(
+        _ mesh: Mesh, projected: [Vector], frame: Frame, supported: inout [Bool], budgetLimitedFrames: inout Int
+    ) throws -> [Bool] {
+        let width = frame.record.depthWidth, height = frame.record.depthHeight
+        let depths = (0..<(width * height)).map { frame.measuredDepth(at: $0) }
+        var verified = Array(repeating: false, count: mesh.faces.count)
+        var remainingCells = Limits.supportCellsPerFrame
+        var budgetLimited = false
         for (i, face) in mesh.faces.enumerated() {
             if i.isMultiple(of: 16_384) { try Task.checkCancellation() }
+            let ia = Int(face.indices.x), ib = Int(face.indices.y), ic = Int(face.indices.z)
+            let a = projected[ia], b = projected[ib], c = projected[ic]
+            guard visible(a), visible(b), visible(c) else { continue }
+            let facing = (mesh.vertices[ia] + mesh.vertices[ib] + mesh.vertices[ic]) / 3 - frame.camera.origin
+            let incidence = dot(face.normal, facing)
+            guard incidence * incidence >= 0.25 * dot(facing, facing) else { continue } // within 60° of the normal
+            guard footprintAgrees(a, b, c, width: width, height: height, depths: depths,
+                                  remainingCells: &remainingCells, budgetLimited: &budgetLimited) else { continue }
+            verified[i] = true
+            supported[i] = true
+        }
+        if budgetLimited { budgetLimitedFrames += 1 }
+        return verified
+    }
+
+    private static func footprintAgrees(
+        _ a: Vector, _ b: Vector, _ c: Vector, width: Int, height: Int, depths: [Float],
+        remainingCells: inout Int, budgetLimited: inout Bool
+    ) -> Bool {
+        func matches(_ measured: Float, _ expected: Float) -> Bool {
+            measured > 0 && expected >= 0.1 && expected <= Limits.maxDepth
+                && abs(measured - expected) <= min(0.04, max(0.02, 0.01 * expected))
+        }
+        func depthPixel(_ p: Vector) -> SIMD2<Float> { SIMD2(p.x * Float(width), p.y * Float(height)) }
+        let p = depthPixel(a), q = depthPixel(b), r = depthPixel(c)
+        guard matches(depths[Int(p.y) * width + Int(p.x)], a.z),
+              matches(depths[Int(q.y) * width + Int(q.x)], b.z),
+              matches(depths[Int(r.y) * width + Int(r.x)], c.z) else { return false }
+        let minX = Int(min(p.x, q.x, r.x)), maxX = Int(max(p.x, q.x, r.x))
+        let minY = Int(min(p.y, q.y, r.y)), maxY = Int(max(p.y, q.y, r.y))
+        let cells = (maxX - minX + 1) * (maxY - minY + 1)
+        if cells == 1 { return true } // all triangle depths lie between the three checked depths
+        guard cells <= remainingCells else {
+            budgetLimited = true
+            return false
+        }
+        let pq = q - p, pr = r - p
+        let det = pq.x * pr.y - pq.y * pr.x
+        guard abs(det) > 0.000001 else { return false }
+        remainingCells -= cells
+        // Barycentric weights vary linearly across the depth image. Expand each edge
+        // by half a cell to visit even partly covered mask, confidence and depth pixels.
+        let dx = Vector(pq.y - pr.y, pr.y, -pq.y) / det
+        let dy = Vector(pr.x - pq.x, -pr.x, pq.x) / det
+        let slack = Vector(abs(dx.x) + abs(dy.x), abs(dx.y) + abs(dy.y), abs(dx.z) + abs(dy.z)) * 0.5
+        let inverseDepth = Vector(1 / a.z, 1 / b.z, 1 / c.z)
+        for y in minY...maxY {
+            let row = Vector(1, 0, 0) + (Float(y) + 0.5 - p.y) * dy
+            for x in minX...maxX {
+                let weights = row + (Float(x) + 0.5 - p.x) * dx
+                if weights.x < -slack.x || weights.y < -slack.y || weights.z < -slack.z { continue }
+                // ARKit stores optical Z. Its reciprocal interpolates linearly in screen space.
+                let expected = 1 / dot(weights, inverseDepth)
+                if !matches(depths[y * width + x], expected) { return false }
+            }
+        }
+        return true
+    }
+
+    private static func assignFaces(
+        _ mesh: Mesh, projectedVertices: [Vector], verified: [Bool], frame: Frame, index: Int32,
+        imageQuality: Float, assignments: inout [Assignment]
+    ) throws {
+        for (i, face) in mesh.faces.enumerated() {
+            if i.isMultiple(of: 16_384) { try Task.checkCancellation() }
+            if !verified.isEmpty && !verified[i] { continue }
             let ia = Int(face.indices.x)
             let ib = Int(face.indices.y)
             let ic = Int(face.indices.z)
@@ -937,11 +1076,12 @@ nonisolated enum RoomPhotoCompiler {
     }
 
     private static func writeGLB(
-        _ mesh: Mesh, assignments: [Assignment], sources: [TextureSource?], working: URL, output: URL
+        _ mesh: Mesh, assignments: [Assignment], supported: [Bool], sources: [TextureSource?], working: URL, output: URL
     ) throws -> (textured: Int, frameIDs: [Int], geometryBytes: Int, texturedArea: Double,
                  texturePixels: Int, projectedTexels: Double) {
         var groups: [Int32: [UInt32]] = [:]
         for (index, assignment) in assignments.enumerated() {
+            if !supported.isEmpty && !supported[index] { continue }
             groups[assignment.frame, default: []].append(UInt32(index))
         }
         let body = working.appendingPathComponent("glb.bin")

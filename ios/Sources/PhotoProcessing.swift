@@ -9,12 +9,8 @@ final class PhotoProcessing: ObservableObject {
     @Published private(set) var stage = ""
     @Published private(set) var revision = 0
     private var runner: Task<Void, Never>?
-    private struct Request {
-        let scan: SavedScan
-        let improveCoverage: Bool
-    }
-    private var current: Request?
-    private var pending: [Request] = []
+    private var current: SavedScan?
+    private var pending: [SavedScan] = []
     private var capturing = false
 
     struct Status: Codable {
@@ -38,13 +34,10 @@ final class PhotoProcessing: ObservableObject {
         return try? JSONDecoder().decode(Status.self, from: data)
     }
 
-    func start(_ scan: SavedScan, improveCoverage: Bool = false) {
-        let rebuilding = scan.canRebuildPhotoMesh || improveCoverage
-        let destination = rebuilding ? scan.multiViewPhotoOutput : scan.photoOutput
-        guard scan.hasRecording, activeID == nil, !capturing,
-              !FileManager.default.fileExists(atPath: destination.path) else { return }
+    func start(_ scan: SavedScan) {
+        guard scan.hasRecording, activeID == nil, !capturing else { return }
         activeID = scan.id
-        current = Request(scan: scan, improveCoverage: improveCoverage)
+        current = scan
         let previousIdleSetting = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
         stage = "Reading photo and depth frames"
@@ -74,7 +67,7 @@ final class PhotoProcessing: ObservableObject {
                     }
                     try? files.removeItem(at: work)
                 }
-                try RoomPhotoCompiler.compile(raw: scan.rawURL, mesh: scan.meshURL, output: work) { value, name in
+                let update: @Sendable (Double, String) -> Void = { value, name in
                     Task { @MainActor [weak self] in
                         guard let self, self.activeID == scan.id else { return }
                         let value = min(1, max(0, value))
@@ -84,15 +77,20 @@ final class PhotoProcessing: ObservableObject {
                         self.stage = name
                     }
                 }
+                let (generation, poses) = try ScanAlignmentProcessing.prepare(scan, progress: update)
+                let destination = generation.appending(path: "PhotoModel")
+                await MainActor.run { if self.activeID == scan.id { self.revision += 1 } }
+                if ScanAlignmentProcessing.hasPhotoOutput(in: generation) { return }
+                if let report = poses.report, !report.segments.contains(where: { $0.state != .quarantined }) { return }
+                try RoomPhotoCompiler.compile(raw: scan.rawURL, mesh: scan.meshURL, output: work,
+                                              admit: poses.admittedRecord,
+                                              requireDepthSupport: poses.requiresDepthSupport) { value, name in
+                    update(0.38 + 0.62 * value, name)
+                }
                 try Task.checkCancellation()
                 let outputs = ["Room.glb", "Depth.ply"]
                 guard outputs.contains(where: { files.fileExists(atPath: work.appending(path: $0).path) }) else {
                     throw CocoaError(.fileReadCorruptFile)
-                }
-                if rebuilding && !files.fileExists(atPath: work.appending(path: "Room.glb").path) {
-                    throw NSError(domain: "PhotoProcessing", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey: "The recording produced depth points only. Your previous export is available."
-                    ])
                 }
                 try files.moveItem(at: work, to: destination)
             }
@@ -132,9 +130,9 @@ final class PhotoProcessing: ObservableObject {
 
     func enqueue(_ scans: [SavedScan]) {
         for scan in scans where scan.hasRecording && activeID != scan.id &&
-            !pending.contains(where: { $0.scan.id == scan.id }) &&
+            !pending.contains(where: { $0.id == scan.id }) &&
             !FileManager.default.fileExists(atPath: scan.photoOutput.path) {
-            pending.append(Request(scan: scan, improveCoverage: false))
+            pending.append(scan)
         }
         startNext()
     }
@@ -142,7 +140,7 @@ final class PhotoProcessing: ObservableObject {
     private func startNext() {
         while !capturing, activeID == nil, !pending.isEmpty {
             let request = pending.removeFirst()
-            start(request.scan, improveCoverage: request.improveCoverage)
+            start(request)
         }
     }
 

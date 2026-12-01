@@ -58,6 +58,11 @@ enum PhotoSpatialEvidence {
     }
 
     static func frame(frameID: Int, raw: URL, source: Source? = nil) -> RoomPhotoCompiler.Frame? {
+        guard let poses = try? SavedRegistrationPoses.load(raw: raw) else { return nil }
+        return frame(frameID: frameID, raw: raw, source: source, poses: poses)
+    }
+
+    static func frame(frameID: Int, raw: URL, source: Source? = nil, poses: SavedRegistrationPoses) -> RoomPhotoCompiler.Frame? {
         guard frameID >= 0,
               let info = try? raw.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
               info.isDirectory == true, info.isSymbolicLink != true else { return nil }
@@ -80,7 +85,8 @@ enum PhotoSpatialEvidence {
               source.map({ Data(SHA256.hash(data: bytes)) == $0.digest }) != false,
               let record = try? JSONDecoder().decode(RGBDKeyframe.self, from: bytes), record.id == frameID,
               source.map({ record.imageFile == $0.image.lastPathComponent }) != false,
-              let frame = try? RoomPhotoCompiler.Frame(record: record, raw: raw), usable(frame) else { return nil }
+              let admitted = poses.admittedRecord(record),
+              let frame = try? RoomPhotoCompiler.Frame(record: admitted, raw: raw), usable(frame) else { return nil }
         return frame
     }
 

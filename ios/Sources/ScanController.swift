@@ -28,6 +28,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
     @Published private(set) var instruction = "Move slowly and revisit areas from different angles."
     @Published private(set) var scans = SavedScan.load()
     @Published private(set) var logs = ScanRunLog.load()
+    @Published private(set) var registrationGuidance: String?
     @Published private(set) var tracking = "Starting tracking"
     @Published private(set) var triangleCount = 0
     @Published private(set) var livePlan: FloorPlan?
@@ -83,6 +84,15 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
     private var snapshot: [MeshChunk] = []
     private var latestRoom: CapturedRoom?
     private var stairCapture = StairScanCapture()
+    private struct RoomCheckpoint {
+        let room: CapturedRoom
+        let stairs: StairScanCapture
+    }
+    private var checkpoints = LiveRegistrationCheckpoints<RoomCheckpoint>()
+    private var registration: LiveRegistrationGuard?
+    private var guidanceUntil = -Double.infinity
+    private var fallbackWallMonitor = DiagnosticWallMonitor()
+    private var nextFallbackWallCheck = -Double.infinity
     private var stairUpdate: Task<Void, Never>?
     private var nextStairUpdate = 0.0
     private var nextStairCheckpoint = 0.0
@@ -234,7 +244,19 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
             let directory = try SavedScan.beginRecording(id: runID)
             let package = directory.deletingLastPathComponent()
             createdPackage = package
-            let newRecorder = try RGBDRecorder(directory: directory)
+            let alignment = LiveRegistrationGuard(directory: package, verify: { previous, current in
+                guard let fit = try? RegistrationMotion.estimate(previous: previous, current: current, raw: directory) else { return (.inconclusive, nil) }
+                let evidence = LiveRegistrationBoundary.Evidence(inlierCount: fit.inlierCount, fittedResidualMeters: fit.medianResidual,
+                                                                 savedResidualMeters: fit.savedMedianResidual)
+                let verdict = LiveRegistrationGuard.classify(inliers: fit.inlierCount, fittedError: fit.medianResidual, savedError: fit.savedMedianResidual)
+                return (verdict, evidence)
+            }, notify: { [weak self] event in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.runID == requestedRun, self.state == .scanning || self.state == .processing else { return }
+                    self.registrationEvent(event)
+                }
+            })
+            let newRecorder = try RGBDRecorder(directory: directory, onCommit: { alignment.accept($0) })
             try area.save(in: package)
             if let visit { useProperty(of: visit) }
             propertySurvey.begin(scanDirectory: package, includeLocation: wantsLocation)
@@ -245,6 +267,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
                                                        propertyName: propertySurvey.propertyName,
                                                        streetAddress: propertySurvey.streetAddress, unit: propertySurvey.unit,
                                                        locationOverride: locationOverride)
+            registration = alignment
             recorder = newRecorder
             pausedWalkthrough = nil
             savedID = nil
@@ -332,6 +355,9 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         displayTicks += 1
         if let frame = view?.session.currentFrame, frame.timestamp > offeredTimestamp {
             offeredTimestamp = frame.timestamp
+            if case .normal = frame.camera.trackingState {
+                registration?.observe(timestamp: frame.timestamp, pose: frame.camera.transform)
+            } else { registration?.observe(timestamp: frame.timestamp, pose: nil) }
             if captureVisible && sceneActive {
                 let configuration = view?.session.configuration
                 recorder.offer(frame, coverageWorker: coverageWorker,
@@ -344,6 +370,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastCounterTime >= 0.2 else { return }
         lastCounterTime = now
+        if registrationGuidance != nil, now >= guidanceUntil { registrationGuidance = nil }
         let stats = recorder.stats
         if pairsWritten != stats.written { pairsWritten = stats.written }
         if recordingIssue != stats.issue { recordingIssue = stats.issue }
@@ -754,7 +781,32 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         diagnostics?.note("scan_camera_fallback", "No depth with \(requested.captureDeviceType.rawValue); returning to \(automatic.captureDeviceType.rawValue)")
     }
 
-    private func beginProcessing() {
+    private func registrationEvent(_ event: LiveRegistrationGuard.Event) {
+        switch event {
+        case .checking(let candidate):
+            checkpoints.pin(candidate)
+            registrationGuidance = "Checking alignment. Hold the camera on a familiar corner."
+            guidanceUntil = ProcessInfo.processInfo.systemUptime + 5
+        case .checked(let candidate, .jump), .checked(let candidate, .checkpointUnavailable):
+            diagnostics?.note(candidate.pendingVerification == true ? "registration_checkpoint_storage" : "registration_jump",
+                              "lastTrustedFrame=\(candidate.lastTrustedFrameID) firstSuspectFrame=\(candidate.firstSuspectFrameID)")
+            if state == .scanning { stopSegment(omitMesh: true) }
+        case .checked(let candidate, let verdict):
+            checkpoints.release(candidate)
+            diagnostics?.note("registration_check", "frame=\(candidate.firstSuspectFrameID) verdict=\(verdict)")
+            if case .consistent = verdict { break }
+            fallthrough
+        case .overloaded:
+            registrationGuidance = "Alignment uncertain. Revisit a familiar corner, or pause to start a new part."
+            guidanceUntil = ProcessInfo.processInfo.systemUptime + 8
+        case .gap(let seconds):
+            diagnostics?.note("registration_gap", "seconds=\(seconds)")
+            registrationGuidance = "Photos and depth were interrupted. Check the previous corner before extending the plan."
+            guidanceUntil = ProcessInfo.processInfo.systemUptime + 6
+        }
+    }
+
+    private func beginProcessing(omitMesh: Bool = false) {
         state = .processing
         resetLiveCoverage()
         walkthroughMiniMap.reset()
@@ -768,7 +820,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         }
         samplingTask?.cancel()
         samplingTask = nil
-        if let frame = view?.session.currentFrame, frame.timestamp > captureFrameFloor {
+        if !omitMesh, let frame = view?.session.currentFrame, frame.timestamp > captureFrameFloor {
             snapshot = frame.anchors.compactMap { ($0 as? ARMeshAnchor).map(MeshChunk.init) }
         } else {
             snapshot = []
@@ -790,9 +842,9 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
 
     func pauseWalkthrough() { stopSegment() }
 
-    private func stopSegment() {
+    private func stopSegment(omitMesh: Bool = false) {
         guard state == .scanning, let roomSession else { return }
-        beginProcessing()
+        beginProcessing(omitMesh: omitMesh)
         diagnostics?.record(.finishRequested)
         roomSession.stop(pauseARSession: true)
         stopTimeout = Task { [weak self, weak roomSession] in
@@ -851,11 +903,14 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
                 return
             }
         }
+        registration?.cancel()
         suspendFlashlight(reason: "capture_cancelled")
         propertySurvey.cancel()
         if let recorder {
+            let alignment = registration
             Task {
                 _ = await recorder.finish()
+                _ = await alignment?.finish()
                 try? FileManager.default.removeItem(at: folder)
             }
             self.recorder = nil
@@ -897,6 +952,12 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         activeWalkthrough = nil
         snapshot = []
         livePlan = nil
+        registration = nil
+        registrationGuidance = nil
+        checkpoints = LiveRegistrationCheckpoints()
+        fallbackWallMonitor = DiagnosticWallMonitor()
+        nextFallbackWallCheck = -.infinity
+        guidanceUntil = -.infinity
         latestRoom = nil
         stairUpdate?.cancel()
         stairUpdate = nil
@@ -922,17 +983,33 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         }
     }
 
+    private func observeWallFits(_ room: CapturedRoom, at now: Double) -> DiagnosticWallRevision? {
+        if let diagnostics { return diagnostics.recordRoom(room) }
+        // Keep the live wall warning available even when the diagnostic stream could not be opened.
+        guard now >= nextFallbackWallCheck else { return nil }
+        nextFallbackWallCheck = now + 1
+        _ = fallbackWallMonitor.inspect(ScanDiagnostics.wallFits(room), at: now)
+        return fallbackWallMonitor.latestRevision
+    }
+
     nonisolated func captureSession(_ session: RoomCaptureSession, didUpdate room: CapturedRoom) {
         let identifier = ObjectIdentifier(session)
         Task { @MainActor in
             guard self.state == .scanning, self.roomSession.map(ObjectIdentifier.init) == identifier else { return }
             self.latestRoom = room
             let now = ProcessInfo.processInfo.systemUptime
-            self.diagnostics?.recordRoom(room)
+            if let revision = self.observeWallFits(room, at: now), now >= self.guidanceUntil,
+               revision.elapsedSeconds - revision.referenceElapsedSeconds >= 6 || revision.score >= 2 {
+                self.registrationGuidance = "A previously scanned wall shifted. Revisit its corner or pause to start a new part."
+                self.guidanceUntil = now + 7
+            }
             if now >= self.nextRoomUpdate {
                 self.nextRoomUpdate = now + (self.mode == .room ? 0.2 : 0.45)
                 let plan = FloorPlan(room: room)
                 self.stairCapture.observe(room: room, plan: plan)
+                if let timestamp = self.view?.session.currentFrame?.timestamp, timestamp > self.captureFrameFloor, !room.walls.isEmpty {
+                    self.checkpoints.observe(at: timestamp, value: RoomCheckpoint(room: room, stairs: self.stairCapture))
+                }
                 self.livePlan = plan
                 if self.mode == .mesh { self.walkthroughMiniMap.setDrawing(MiniMapDrawing(plan: plan)) }
             }
@@ -976,11 +1053,24 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         stopTimeout?.cancel()
         stopTimeout = nil
         pauseCamera()
-        var room = latestRoom
+        let stats = await frameDrain?.value
+        let boundary = await registration?.finish()
+        let checkpoint = boundary.flatMap { checkpoints.preceding($0) }
+        var room = boundary == nil ? latestRoom : checkpoint?.room
         var issue = issue
+        if let boundary {
+            snapshot = []
+            stairCapture = checkpoint?.stairs ?? StairScanCapture()
+            if boundary.pendingVerification == true {
+                issue = "Alignment verification could not be saved. Only measurements from before the unchecked camera step can be mapped."
+            } else { issue = checkpoint == nil
+                ? "Tracking jumped before a room checkpoint was available. The original photos and depth are saved."
+                : "Camera tracking jumped. The floor plan uses the last room checkpoint before the jump."
+            }
+        }
         diagnostics?.record(.processing)
         if issue != nil { diagnostics?.note("room_fallback", "Using available capture after RoomPlan stop or failure") }
-        if let data, issue == nil {
+        if boundary == nil, let data, issue == nil {
             do {
                 let finalRoom = try await RoomBuilder(options: [.beautifyObjects]).capturedRoom(from: data)
                 if finalRoom.walls.isEmpty && room?.walls.isEmpty == false {
@@ -1003,7 +1093,9 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         var stairDocument: StairCaptureDocument?
         if hasLevelEvidence || attemptedStairCheckpoint || !hasFinalWalls {
             let observations = stairCapture, base = finalPlan ?? FloorPlan(features: [])
-            let document = await Task.detached(priority: .userInitiated) { observations.document(base: base) }.value
+            let document = await Task.detached(priority: .userInitiated) {
+                observations.document(base: base, lastTrustedFrameID: boundary?.lastTrustedFrameID)
+            }.value
             if hasLevelEvidence || attemptedStairCheckpoint { stairDocument = document }
             if hasLevelEvidence || (!hasFinalWalls && document.plan.features.contains(where: { $0.kind == .wall })) {
                 plan = document.plan
@@ -1013,7 +1105,6 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         if !hasFinalWalls { diagnostics?.record(.noWalls) }
         let chunks = snapshot
         snapshot = []
-        let stats = await frameDrain?.value
         if let stats {
             diagnostics?.note("rgbd_final", "offered=\(stats.offered) written=\(stats.written) dropped=\(stats.dropped) missingDepth=\(stats.missingDepth) bytes=\(stats.bytes)")
         }
@@ -1023,6 +1114,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         var recordedScan: SavedScan?
         do {
             diagnostics?.record(.saving)
+            if let boundary { try boundary.write(in: SavedScan.directory.appending(path: runID.uuidString)) }
             let scan = try await save(chunks: chunks, plan: plan, stairDocument: stairDocument, room: room, issue: combinedIssue.isEmpty ? nil : combinedIssue, frames: paired)
             scans.insert(scan, at: 0)
             diagnostics?.record(.saved)

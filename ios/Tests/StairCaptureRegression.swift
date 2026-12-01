@@ -98,6 +98,27 @@ import Foundation
         let afterLoss = try StairScanSnapshot.load(in: segment, fallbackPlan: ground)
         precondition(afterLoss.evidence.levels.map(\.status) == [.measured, .suggested])
         precondition(interruptedDoc.path.samples == path && interruptedDoc.path.breaks == [19])
+        let boundary = LiveRegistrationBoundary(version: 1, lastTrustedFrameID: 12, firstSuspectFrameID: 13,
+                                                previousTimestamp: 4.8, currentTimestamp: 5.2)
+        var provisional = boundary
+        provisional.pendingVerification = true
+        try provisional.write(in: segment)
+        let reopened = try StairCaptureDocument.read(in: segment)
+        precondition(reopened == nil)
+        try boundary.write(in: segment)
+        // The untagged stair checkpoint contains later walls; the raw path continues after the cut.
+        let guarded = try StairScanSnapshot.load(in: segment, fallbackPlan: ground)
+        precondition(guarded.evidence.levels.map(\.status) == [.measured, .suggested])
+        let stale = try StairCaptureDocument.read(in: segment)
+        precondition(stale == nil)
+        try interrupted.document(base: ground, lastTrustedFrameID: 12).save(in: segment)
+        let badPath = try StairCaptureDocument.read(in: segment)
+        precondition(badPath == nil)
+        var safePrefix = StairScanCapture()
+        for sample in path where sample.time <= boundary.previousTimestamp { safePrefix.append(sample) }
+        try safePrefix.document(base: ground, lastTrustedFrameID: 12).save(in: segment)
+        let safeDocument = try StairCaptureDocument.read(in: segment)
+        precondition(safeDocument?.lastTrustedFrameID == 12 && safeDocument?.path.samples.isEmpty == false)
         let next = StairScanCapture()
         precondition(!next.hasLevelEvidence && next.path.samples.isEmpty)
         print("PASS stair capture persistence, missing-storey geometry, stable references, edits, interrupted package recovery, legacy transforms and tracking breaks")

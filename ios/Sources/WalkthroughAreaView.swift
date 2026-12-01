@@ -96,6 +96,7 @@ struct PausedVisitView: View {
     let end: () -> Void
     @State private var area: WalkthroughArea
     @State private var lastPart = "Saved part"
+    @State private var alignmentPause: String?
     @State private var confirmEnd = false
     @State private var issue: String?
     @Environment(\.dismiss) private var dismiss
@@ -112,6 +113,9 @@ struct PausedVisitView: View {
             Form {
                 if let last = visit.segmentIDs.last {
                     Section("Saved") {
+                        if let alignmentPause {
+                            Label(alignmentPause, systemImage: "viewfinder")
+                        }
                         HStack(spacing: 12) {
                             VisitScanThumbnail(scanID: last, width: 80, height: 58)
                             VStack(alignment: .leading, spacing: 3) {
@@ -156,6 +160,11 @@ struct PausedVisitView: View {
             .task(id: visit.id) {
                 guard let id = visit.segmentIDs.last else { return }
                 let directory = SavedScan.directory.appending(path: id.uuidString)
+                if let boundary = try? LiveRegistrationBoundary.read(in: directory) {
+                    alignmentPause = boundary.pendingVerification == true
+                        ? "Alignment verification was interrupted. Resume from a familiar doorway or corner to start a separately mapped part."
+                        : "Camera tracking jumped. Resume from a familiar doorway or corner to start a separately mapped part of this visit."
+                } else { alignmentPause = nil }
                 if let saved = try? WalkthroughAreaTimeline.load(in: directory).markers.last?.area, !saved.displayName.isEmpty {
                     lastPart = saved.displayName
                 }

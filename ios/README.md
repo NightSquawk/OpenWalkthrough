@@ -4,6 +4,16 @@ Capture a room with a LiDAR-equipped iPhone running iOS 18 or later. Saved visit
 
 Open a saved visit’s **Floor plan** to see which walls would benefit from another pass. A rust-colored stripe identifies a wall where the upper LiDAR surface disagrees with the plan or where a short adjoining wall has little supporting geometry. A diamond pinpoints the shortest segments. **Walls to rescan** lists the wall IDs and how to capture them. The exported floor plan repeats the flags in its drawing and measurement table.
 
+## Tracking across passes
+
+A sudden change in camera pose triggers a local check against the motion visible in the photos and LiDAR depth. If the check confirms a jump, the app pauses the visit and saves the preceding floor-plan checkpoint when available. Tap **Resume** from a familiar corner to start a separately mapped part. A shifting wall or an inconclusive check shows guidance while capture continues.
+
+New recordings get an alignment review during local photo processing. For an older recording, open its saved scan and tap **Check and repair alignment**. The review checks for abrupt jumps and revisits to earlier views. It realigns camera poses when independent views and surfaces support a common position. Unresolved intervals are excluded from the rebuilt spatial outputs. The floor plan can adjust a wall and still flag it for a rescan if the adjustment leaves substantial error. A flagged length reads **Verify** in the PDF.
+
+**Frames excluded on return visits** lists the matching views, the time between them and the individual frames withheld. This check can catch a return to a different recorded position even when every adjacent camera step looks normal. The alignment review PDF includes the number of excluded frames.
+
+The reviewed plan, dimension checks and PDF share the same wall references. Spatial photo tools use the accepted camera poses. A rebuilt photo mesh from a partly excluded or realigned scan omits faces lacking depth support. Explicit manual drawings take precedence in the plan and PDF. Use **Original scan** to inspect the captured geometry. Photos and measured source files remain available locally. Each resumed part has its own coordinate system. After a camera correction or exclusion, the reviewed level maps use measured floor and stair geometry to place landings.
+
 ## Stairs and levels
 
 For two floors in one building, keep the scan running. Sweep the floor at the foot of the staircase, follow the flight at a comfortable walking pace, then capture the landing and nearby floor and walls. The mini-map shows the stair footprint and uses camera elevation to select the level. The status below the preview shows when the scan has found stairs or still needs a landing. **Pause** and **Resume** start a separate coordinate system and remain appropriate for a detached building.
@@ -56,6 +66,13 @@ bash ios/Tests/run-diagnostic-tracking-regression.sh
 bash ios/Tests/run-wall-rescan-regression.sh
 bash ios/Tests/run-walkthrough-regression.sh
 bash ios/Tests/run-coverage-regression.sh
+bash ios/Tests/run-live-registration-regression.sh
+bash ios/Tests/run-registration-motion-regression.sh
+bash ios/Tests/run-registration-repair-regression.sh
+bash ios/Tests/run-registration-walls-regression.sh
+bash ios/Tests/run-registered-photo-regression.sh
+bash ios/Tests/run-registration-pipeline-regression.sh
+bash ios/Tests/run-photo-mesh-support-regression.sh
 ```
 
 To verify transfers against a built OpenWalkthrough server as well, pass its executable to `python3 ios/Tests/run-sharing-regression.py --server-binary /path/to/openwalkthrough`. The test starts a temporary loopback library with a generated test token.

@@ -17,17 +17,19 @@ struct RoomCameraStop: Sendable {
 
     static func load(raw: URL?) throws -> [Self] {
         guard let raw, let contents = try? FileManager.default.contentsOfDirectory(at: raw, includingPropertiesForKeys: nil) else { return [] }
+        guard let poses = try? SavedRegistrationPoses.load(raw: raw) else { return [] }
         let files = contents.compactMap { url -> (Int, URL)? in
-            guard url.pathExtension == "json", let index = Int(url.deletingPathExtension().lastPathComponent) else { return nil }
+            guard url.pathExtension == "json", let index = Int(url.deletingPathExtension().lastPathComponent),
+                  index >= 0, poses.mayAdmit(id: index) else { return nil }
             return (index, url)
         }.sorted { $0.0 < $1.0 }
         var stops: [Self] = []
         let count = min(24, files.count)
         for ordinal in 0..<count {
             try Task.checkCancellation()
-            let file = files[ordinal * (files.count - 1) / max(1, count - 1)].1
-            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 16_384,
-                  let data = try? Data(contentsOf: file), let frame = try? JSONDecoder().decode(RGBDKeyframe.self, from: data),
+            let (id, file) = files[ordinal * (files.count - 1) / max(1, count - 1)]
+            guard let original = try? RecordedPhotoCatalog.metadata(file), original.id == id,
+                  let frame = poses.admittedRecord(original),
                   let stop = Self(pose: frame.cameraToWorld) else { continue }
             if let last = stops.last, simd_distance(last.eye, stop.eye) < 0.25,
                simd_dot(last.forward, stop.forward) > 0.94 { continue }

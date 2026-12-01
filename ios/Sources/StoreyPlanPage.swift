@@ -103,9 +103,9 @@ struct StoreyPlanPage: Identifiable {
 
 @MainActor
 func writeStoreyPDF(_ pages: [StoreyPlanPage], to url: URL, showFurniture: Bool, edited: Bool = false,
-                    rescanWallIDs: Set<String> = []) throws {
+                    rescanWallIDs: Set<String> = [], alignmentNote: String? = nil) throws {
     let sections = pages.map {
         PlanPDFSection(plan: $0.plan, levelTitle: $0.title, detail: $0.detail, stairs: $0.stairs, mapFrame: $0.frame)
     }
-    try writePlanPDF(sections, to: url, showFurniture: showFurniture, edited: edited, rescanWallIDs: rescanWallIDs)
+    try writePlanPDF(sections, to: url, showFurniture: showFurniture, edited: edited, rescanWallIDs: rescanWallIDs, alignmentNote: alignmentNote)
 }

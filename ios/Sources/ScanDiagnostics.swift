@@ -167,8 +167,9 @@ final class ScanDiagnostics {
     }
 
     /// RoomPlan updates are coalesced to one per second. Final rooms bypass the update interval.
-    func recordRoom(_ room: CapturedRoom, update: RoomUpdate = .update) {
-        guard closeTask == nil else { return }
+    @discardableResult
+    func recordRoom(_ room: CapturedRoom, update: RoomUpdate = .update) -> DiagnosticWallRevision? {
+        guard closeTask == nil else { return nil }
         let now = elapsed
         let lane: ScanDiagnosticsWriter.Lane
         switch update {
@@ -176,18 +177,18 @@ final class ScanDiagnostics {
             counts.roomUpdatesReceived += 1
             guard now - lastRoomAt >= 1 else {
                 counts.roomUpdatesCoalesced += 1
-                return
+                return nil
             }
             lastRoomAt = now
             lane = .roomUpdate
         case .final:
             lane = .control
         }
-        recordWallFits(room.walls.prefix(DiagnosticWallMonitor.wallLimit).compactMap(Self.wallFit), at: now)
+        let revision = recordWallFits(Self.wallFits(room), at: now)
         guard writer.reserve(lane) else {
             if update == .update { counts.roomUpdatesDroppedByQueue += 1 }
             else { counts.controlsDroppedByQueue += 1 }
-            return
+            return revision
         }
         let payload = RoomPayload(
             update: update,
@@ -199,14 +200,22 @@ final class ScanDiagnostics {
             objects: ConfidenceCounts(room.objects, confidence: \.confidence)
         )
         writer.submit("room_plan", lane: lane, elapsed: now) { payload }
+        return revision
     }
 
-    func recordWallFits(_ walls: [DiagnosticWallFit], at now: Double) {
-        guard closeTask == nil else { return }
-        if let revision = wallMonitor.inspect(walls, at: now) {
+    @discardableResult
+    func recordWallFits(_ walls: [DiagnosticWallFit], at now: Double) -> DiagnosticWallRevision? {
+        guard closeTask == nil else { return nil }
+        let revision = wallMonitor.inspect(walls, at: now)
+        if let revision {
             submitControl("wall_fit_revision", revision, at: now)
         }
         counts.wallFits = wallMonitor.summary
+        return wallMonitor.latestRevision
+    }
+
+    static func wallFits(_ room: CapturedRoom) -> [DiagnosticWallFit] {
+        room.walls.prefix(DiagnosticWallMonitor.wallLimit).compactMap(Self.wallFit)
     }
 
     private static func wallFit(_ surface: CapturedRoom.Surface) -> DiagnosticWallFit? {

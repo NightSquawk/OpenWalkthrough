@@ -44,6 +44,7 @@ struct DiagnosticWallMonitor {
     private var references: [UUID: Reference] = [:]
     private var lastEventTime = -Double.infinity
     private(set) var summary = Summary()
+    private(set) var latestRevision: DiagnosticWallRevision?
 
     /// Called by the live room sampler at most once per second, plus its final room. References are
     /// retained across temporary absences. A disjoint replacement resets that wall's baseline.
@@ -77,6 +78,7 @@ struct DiagnosticWallMonitor {
             summary.strongest.sort { $0.score > $1.score }
             if summary.strongest.count > 3 { summary.strongest.removeLast() }
         }
+        latestRevision = peak
         guard let peak, summary.eventsOffered < Self.eventLimit, time - lastEventTime >= 5 else { return nil }
         lastEventTime = time
         summary.eventsOffered += 1

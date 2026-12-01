@@ -16,6 +16,9 @@ struct PropertyTourView: View {
 
     let scan: SavedScan
     var displayedPlan: FloorPlan? = nil
+    var includeManualEdits = true
+    @State private var revision = 0
+    @State private var registration: RegistrationLocation.Snapshot?
     @State private var tour: PropertyTour?
     @State private var layout: PropertyTourLayout?
     @State private var preview: PropertyTour?
@@ -69,44 +72,59 @@ struct PropertyTourView: View {
                 }
             }
         }
-        .task(id: scan.id) {
+        .onReceive(NotificationCenter.default.publisher(for: RegistrationLocation.didPublish).receive(on: RunLoop.main)) { notification in
+            if notification.object as? URL == scan.directory.standardizedFileURL {
+                editing = false
+                showingExporter = false
+                exportDocument = nil
+                exportRequest = nil
+                revision += 1
+            }
+        }
+        .task(id: "\(scan.id)-\(revision)") {
             let scan = scan
             let displayedPlan = displayedPlan
+            let includeEdits = includeManualEdits
             tour = nil
             layout = nil
             preview = nil
             propertyTitle = nil
             selection = 0
+            registration = nil
             loadIssue = nil
             do {
                 let loaded = try await propertyTourWork {
+                    let source = try RegistrationLocation.Snapshot(in: scan.directory)
                     let layout = try PropertyTourLayout.load(in: scan.directory)
-                    let tour = try PropertyTour.load(scan: scan, layout: layout, displayedPlan: displayedPlan)
+                    let tour = try PropertyTour.load(scan: scan, layout: layout, displayedPlan: displayedPlan, includeManualEdits: includeEdits)
                     guard !tour.viewpoints.isEmpty else { throw PropertyTour.Failure.photos }
-                    return (tour, layout, PropertyTour.propertyLabel(in: scan.directory))
+                    return (tour, layout, PropertyTour.propertyLabel(in: scan.directory), source)
                 }
-                (tour, layout, propertyTitle) = loaded
+                try loaded.3.requireCurrent()
+                (tour, layout, propertyTitle, registration) = loaded
                 showPreview(loaded.0.applying(loaded.1))
             } catch {
                 if !Task.isCancelled { loadIssue = error.localizedDescription }
             }
         }
         .sheet(isPresented: $editing) {
-            if let tour {
-                PropertyTourEditor(tour: tour, savedLayout: layout, directory: scan.directory) { saved in
+            if let tour, let registration {
+                PropertyTourEditor(tour: tour, savedLayout: layout, registration: registration) { saved in
                     layout = saved
                     showPreview(tour.applying(saved))
                 }
             }
         }
         .task(id: exportRequest) {
-            guard let exportRequest, let preview else { return }
+            guard let exportRequest, let preview, let registration else { return }
             defer { self.exportRequest = nil }
             exportDocument = nil
             let displayTitle = exportRequest.title
             do {
+                try registration.requireCurrent()
                 let html = try await propertyTourWork { try preview.html(displayTitle: displayTitle) }
-                exportDocument = PropertyTourDocument(data: html)
+                try registration.requireCurrent()
+                exportDocument = PropertyTourDocument(data: html, registration: registration)
                 showingExporter = true
             } catch {
                 if !Task.isCancelled { exportIssue = error.localizedDescription }
@@ -172,7 +190,7 @@ struct PropertyTourView: View {
 private struct PropertyTourEditor: View {
     let tour: PropertyTour
     let savedLayout: PropertyTourLayout?
-    let directory: URL
+    let registration: RegistrationLocation.Snapshot
     let onSave: (PropertyTourLayout) -> Void
     private let initialDraft: PropertyTourLayout
 
@@ -180,11 +198,11 @@ private struct PropertyTourEditor: View {
     @State private var draft: PropertyTourLayout
     @State private var issue: String?
 
-    init(tour: PropertyTour, savedLayout: PropertyTourLayout?, directory: URL,
+    init(tour: PropertyTour, savedLayout: PropertyTourLayout?, registration: RegistrationLocation.Snapshot,
          onSave: @escaping (PropertyTourLayout) -> Void) {
         self.tour = tour
         self.savedLayout = savedLayout
-        self.directory = directory
+        self.registration = registration
         self.onSave = onSave
         let initial = (savedLayout ?? .automatic(tour.viewpoints)).reconciled(with: tour.viewpoints)
         initialDraft = initial
@@ -271,7 +289,8 @@ private struct PropertyTourEditor: View {
 
     private func save() {
         do {
-            try draft.save(in: directory, expected: savedLayout)
+            try registration.requireCurrent()
+            try draft.save(in: registration.directory, expected: savedLayout)
             onSave(draft)
             dismiss()
         } catch {
@@ -371,15 +390,20 @@ private struct PropertyTourMap: View {
 struct PropertyTourDocument: FileDocument {
     static let readableContentTypes: [UTType] = [.html]
     let data: Data
+    let registration: RegistrationLocation.Snapshot?
 
-    init(data: Data) { self.data = data }
+    init(data: Data, registration: RegistrationLocation.Snapshot) { self.data = data; self.registration = registration }
 
     init(configuration: ReadConfiguration) throws {
         guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
         self.data = data
+        self.registration = nil
     }
 
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        try registration?.requireCurrent()
+        return FileWrapper(regularFileWithContents: data)
+    }
 }
 
 func propertyTourWork<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
@@ -593,10 +617,12 @@ struct PropertyTour: Sendable {
         return Self(viewpoints: visible, plan: plan, openingID: resolved.openingStop)
     }
 
-    static func load(scan: SavedScan, layout: PropertyTourLayout?, displayedPlan: FloorPlan? = nil) throws -> Self {
-        let plan = displayedPlan ?? scan.floorPlan.map {
-            PlanEditStore.load(original: $0, directory: scan.directory).effectivePlan
-        }
+    static func load(scan: SavedScan, layout: PropertyTourLayout?, displayedPlan: FloorPlan? = nil, includeManualEdits: Bool = true) throws -> Self {
+        let plan: FloorPlan?
+        let edits = includeManualEdits ? scan.floorPlan.map { PlanEditStore.load(original: $0, directory: scan.directory) } : nil
+        if let edits, edits.hasEdits { plan = edits.effectivePlan }
+        else if let alignment = try SavedAlignmentPlan.read(for: scan) { plan = alignment.plan }
+        else { plan = displayedPlan ?? scan.floorPlan }
         return try Self(raw: scan.rawURL, plan: plan, retaining: layout?.stopOrder ?? [])
     }
 
@@ -613,9 +639,11 @@ struct PropertyTour: Sendable {
     }
 
     private static func candidates(in raw: URL, retaining retained: Set<Int> = []) throws -> [Viewpoint] {
+        let poses = try SavedRegistrationPoses.load(raw: raw)
         let files = try FileManager.default.contentsOfDirectory(at: raw, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
         let numbered = files.compactMap { url -> (Int, URL)? in
-            guard url.pathExtension == "json", let id = Int(url.deletingPathExtension().lastPathComponent), id >= 0 else { return nil }
+            guard url.pathExtension == "json", let id = Int(url.deletingPathExtension().lastPathComponent), id >= 0,
+                  poses.mayAdmit(id: id) else { return nil }
             return (id, url)
         }.sorted { ($0.0, $0.1.lastPathComponent) < ($1.0, $1.1.lastPathComponent) }
         let sampleCount = min(numbered.count, Limits.metadata)
@@ -628,7 +656,8 @@ struct PropertyTour: Sendable {
             let (id, url) = entry
             guard Self.isRegularFile(url, maxBytes: 16 * 1024),
                   let data = try? Data(contentsOf: url), data.count <= 16 * 1024,
-                  let frame = try? decoder.decode(RGBDKeyframe.self, from: data), frame.id == id,
+                  let original = try? decoder.decode(RGBDKeyframe.self, from: data), original.id == id,
+                  let frame = poses.admittedRecord(original),
                   let viewpoint = Viewpoint(frame: frame, raw: raw, progress: Double(index) / Double(denominator)),
                   Self.isRegularFile(viewpoint.imageURL, maxBytes: 24 * 1024 * 1024) else { continue }
             candidates.append(viewpoint)
@@ -904,12 +933,15 @@ struct PropertyTour: Sendable {
 
 enum PropertyTourExport {
     /// Builds the current renter tour for Files without attaching scan metadata or raw media.
-    static func makeHTML(for scan: SavedScan, includePropertyLabel: Bool = false) async throws -> Data {
+    static func makeHTML(for scan: SavedScan, includePropertyLabel: Bool = false) async throws -> PropertyTourDocument {
         try await propertyTourWork {
+            let registration = try RegistrationLocation.Snapshot(in: scan.directory)
             let layout = try PropertyTourLayout.load(in: scan.directory)
             let tour = try PropertyTour.load(scan: scan, layout: layout).applying(layout)
             let title = includePropertyLabel ? PropertyTour.propertyLabel(in: scan.directory) : nil
-            return try tour.html(displayTitle: title)
+            let data = try tour.html(displayTitle: title)
+            try registration.requireCurrent()
+            return PropertyTourDocument(data: data, registration: registration)
         }
     }
 }

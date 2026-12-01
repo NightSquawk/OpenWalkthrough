@@ -17,15 +17,18 @@ enum SurfacePhotoAngles {
         try Task.checkCancellation()
         guard let files = FileManager.default.enumerator(at: raw, includingPropertiesForKeys: [],
             options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants, .skipsPackageDescendants]) else { return [] }
+        let poses = try SavedRegistrationPoses.load(raw: raw)
 
         // Keep the best observation per ten-degree direction bin, even during a long stationary capture.
         // This caps storage at 36 × 18 small records without dropping the end of long recordings.
         var bins: [Int: SurfacePhotoAngle] = [:]
         for case let file as URL in files {
             try Task.checkCancellation()
-            guard file.pathExtension == "json", let id = Int(file.deletingPathExtension().lastPathComponent), id >= 0 else { continue }
+            guard file.pathExtension == "json", let id = Int(file.deletingPathExtension().lastPathComponent), id >= 0,
+                  poses.mayAdmit(id: id) else { continue }
             autoreleasepool {
-                guard let frame = try? RecordedPhotoCatalog.metadata(file), frame.id == id,
+                guard let original = try? RecordedPhotoCatalog.metadata(file), original.id == id,
+                      let frame = poses.admittedRecord(original),
                       let match = match(world, frame: frame, file: file) else { return }
                 let ray = match.bearing
                 let column = min(35, Int((atan2(ray.x, ray.z) + .pi) * (18 / .pi)))

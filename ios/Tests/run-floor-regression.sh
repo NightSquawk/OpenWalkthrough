@@ -13,8 +13,8 @@ trap 'rm -rf -- "$build_dir"' EXIT
 
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 support="$sdk/System/iOSSupport"
-sources=("$source_dir/FloorPlan.swift" "$source_dir/RoomGeometry.swift" "$source_dir/SavedScan.swift")
-sources+=("$source_dir/StairEvidence.swift" "$source_dir/StairScanCapture.swift" "$source_dir/StoreyPlanPage.swift")
+sources=("$source_dir/FloorPlan.swift" "$source_dir/RoomGeometry.swift" "$source_dir/SavedScan.swift" "$source_dir/RegistrationLocation.swift")
+sources+=("$source_dir/StairEvidence.swift" "$source_dir/LiveRegistrationBoundary.swift" "$source_dir/StairScanCapture.swift" "$source_dir/StoreyPlanPage.swift")
 for renderer in "$source_dir"/Floor*.swift; do
     if [[ "$renderer" != "$source_dir/FloorPlan.swift" ]]; then
         sources+=("$renderer")
@@ -46,6 +46,7 @@ sources+=("$source_dir/PlanEditor.swift")
 "$build_dir/edited-export"
 
 "${compile[@]}" "${sources[@]}" "$source_dir/OBJFields.swift" "$source_dir/WallRescanAnalysis.swift" \
-    "$source_dir/SavedWallReview.swift" "$source_dir/SavedFloorMaps.swift" \
+    "$source_dir/RGBDKeyframe.swift" "$source_dir/RegistrationRepairReport.swift" \
+    "$source_dir/SavedWallReview.swift" "$source_dir/SavedAlignmentPlan.swift" "$source_dir/SavedFloorMaps.swift" \
     "$test_dir/SavedFloorMapsRegression.swift" -o "$build_dir/saved-floor-maps"
 "$build_dir/saved-floor-maps"

@@ -53,7 +53,7 @@ struct ShareScanView: View {
                     Section {
                         if let planURL { choice(.plan, file: planURL, label: editedPlan ? "Edited floor plan" : "Floor plan") }
                         if exists(scan.photoModelURL) { choice(.model, file: scan.photoModelURL, label: "Photo-textured model") }
-                        if exists(scan.meshURL) { choice(.mesh, file: scan.meshURL, label: "Measured mesh") }
+                        if exists(scan.meshURL) { choice(.mesh, file: scan.meshURL, label: SavedMeshView.title) }
                         if planURL == nil && !exists(scan.photoModelURL) && !exists(scan.meshURL) {
                             Text("No plan or model is available for this scan.")
                         }
@@ -98,7 +98,8 @@ struct ShareScanView: View {
 
     private func fileRows(_ files: [SharedUploadDraft.File]) -> some View {
         ForEach(files, id: \.asset) { file in
-            LabeledContent(file.asset.rawValue, value: ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
+            LabeledContent(file.asset == .mesh ? "\(SavedMeshView.title) · \(file.asset.rawValue)" : file.asset.rawValue,
+                           value: ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
         }
     }
 
@@ -110,6 +111,7 @@ struct ShareScanView: View {
         })) {
             VStack(alignment: .leading) {
                 Text(label)
+                if asset == .mesh { Text(SavedMeshView.detail).font(.caption).foregroundStyle(.secondary) }
                 let size = (try? SharedUploadDraft.size(of: file)).map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
                 Text([asset.rawValue, size].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
             }
@@ -118,9 +120,11 @@ struct ShareScanView: View {
 
     private var review: String {
         let assets = SharedAsset.allCases.filter { selected.contains($0) || ($0 == .notes && !selectedNotes.isEmpty) }
-        let names = pending?.files.map(\.asset.rawValue) ?? assets.map(\.rawValue)
+        let files = pending?.files.map(\.asset) ?? assets
+        let names = files.map(\.rawValue)
+        let geometryNote = files.contains(.mesh) ? "\n\n\(SavedMeshView.detail)" : ""
         let origin = pending?.origin ?? saved?.origin
-        return "\(pending?.title ?? title)\n\(origin?.absoluteString ?? "")\n\n\(names.joined(separator: "\n"))"
+        return "\(pending?.title ?? title)\n\(origin?.absoluteString ?? "")\n\n\(names.joined(separator: "\n"))\(geometryNote)"
     }
 
     private func reload() {

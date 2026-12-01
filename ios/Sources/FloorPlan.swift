@@ -774,7 +774,8 @@ struct PlanDrawing {
             let isObject = mark.feature.kind == .object
             let font: Font = isObject ? .system(size: 9) : .system(size: 10, weight: .semibold, design: .monospaced)
             let text: String
-            if isObject { text = mark.feature.displayLabel }
+            if mark.feature.kind == .wall && rescanWallIDs.contains(mark.id) { text = "\(mark.id) · Rescan" }
+            else if isObject { text = mark.feature.displayLabel }
             else if mark.feature.verifiedFixture == .closet { text = "\(mark.id) · Closet · \(FloorPlan.metric(mark.width))" }
             else { text = "\(mark.id) · \(FloorPlan.metric(mark.width))" }
             let isRescanWall = mark.feature.kind == .wall && rescanWallIDs.contains(mark.id)
@@ -860,9 +861,9 @@ func writeFloorPDF(_ plan: FloorPlan, to url: URL) throws {
 
 @MainActor
 func writeFloorPDF(_ plan: FloorPlan, to url: URL, showFurniture: Bool, edited: Bool = false,
-                   rescanWallIDs: Set<String> = []) throws {
+                   rescanWallIDs: Set<String> = [], alignmentNote: String? = nil) throws {
     let section = PlanPDFSection(plan: plan)
-    try writePlanPDF([section], to: url, showFurniture: showFurniture, edited: edited, rescanWallIDs: rescanWallIDs)
+    try writePlanPDF([section], to: url, showFurniture: showFurniture, edited: edited, rescanWallIDs: rescanWallIDs, alignmentNote: alignmentNote)
 }
 
 struct PlanPDFSection {
@@ -875,23 +876,23 @@ struct PlanPDFSection {
 
 @MainActor
 func writePlanPDF(_ sections: [PlanPDFSection], to url: URL, showFurniture: Bool, edited: Bool,
-                  rescanWallIDs: Set<String>) throws {
+                  rescanWallIDs: Set<String>, alignmentNote: String? = nil) throws {
     try UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 792, height: 612)).writePDF(to: url) { pdf in
         var page = 0
         for section in sections {
             drawPlanPDFSection(section, in: pdf, page: &page, showFurniture: showFurniture, edited: edited,
-                               rescanWallIDs: rescanWallIDs)
+                               rescanWallIDs: rescanWallIDs, alignmentNote: alignmentNote)
         }
     }
 }
 
 @MainActor
 private func drawPlanPDFSection(_ section: PlanPDFSection, in pdf: UIGraphicsPDFRendererContext, page: inout Int,
-                                showFurniture: Bool, edited: Bool, rescanWallIDs: Set<String>) {
+                                showFurniture: Bool, edited: Bool, rescanWallIDs: Set<String>, alignmentNote: String?) {
     let plan = section.plan
     let marks = PlanMark.marks(for: plan).filter { $0.feature.kind != .object }
     let inventory = PlanMark.inventory(for: plan, includeObjects: showFurniture)
-    let drawingTop: CGFloat = section.detail == nil ? 73 : 89
+    let drawingTop: CGFloat = (section.detail == nil ? 73 : 89) + (alignmentNote == nil ? 0 : 16)
     let drawingRect = CGRect(x: 28, y: drawingTop, width: 736, height: 538 - drawingTop)
     let flagged = marks.filter { $0.feature.kind == .wall && rescanWallIDs.contains($0.id) }.map(\.id)
     let drawing = FloorDrawing(plan: plan, showFurniture: showFurniture, dimensionOverflowNote: "See measurement pages",
@@ -930,7 +931,7 @@ private func drawPlanPDFSection(_ section: PlanPDFSection, in pdf: UIGraphicsPDF
             let needsRescan = mark.feature.kind == .wall && rescanWallIDs.contains(mark.id)
             let feature = "\(mark.id)  \(mark.feature.kind.rawValue.capitalized)"
             text(needsRescan ? "\(feature)  ·  Rescan" : feature, x: x, y: y, size: 9)
-            text(FloorPlan.metric(mark.width), x: lengthX, y: y, size: 9)
+            text(needsRescan ? "Verify" : FloorPlan.metric(mark.width), x: lengthX, y: y, size: 9)
             let featureHeight: String
             if let top = mark.feature.topY, let bottom = mark.feature.bottomY,
                top.isFinite, bottom.isFinite, top > bottom {
@@ -952,6 +953,7 @@ private func drawPlanPDFSection(_ section: PlanPDFSection, in pdf: UIGraphicsPDF
     let basis = edited ? "Plan includes manual corrections in meters" : "Scan estimates in meters"
     if let status = section.detail { text(status, x: 37, y: 59, size: 10, weight: .semibold) }
     text("\(basis)  ·  \(height)", x: 37, y: section.detail == nil ? 59 : 75, size: 10, color: detail)
+    if let alignmentNote { text(alignmentNote, x: 37, y: drawingTop - 14, size: 10, color: detail) }
     renderer.render { _, draw in
         let context = pdf.cgContext
         context.saveGState()

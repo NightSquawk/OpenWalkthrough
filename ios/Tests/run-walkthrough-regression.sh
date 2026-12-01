@@ -11,8 +11,8 @@ xcrun swiftc -warnings-as-errors "$src/WalkthroughArea.swift" "$tests/Walkthroug
 "$build/areas"
 xcrun swiftc -warnings-as-errors -sdk "$sdk" -target arm64-apple-ios18.0-macabi \
     -F "$support/System/Library/Frameworks" -L "$support/usr/lib" \
-    "$src/FloorPlan.swift" "$src/RoomGeometry.swift" "$src/SavedScan.swift" \
-    "$src/StairEvidence.swift" "$src/StairScanCapture.swift" "$src/StoreyPlanPage.swift" \
+    "$src/FloorPlan.swift" "$src/RoomGeometry.swift" "$src/SavedScan.swift" "$src/RegistrationLocation.swift" \
+    "$src/StairEvidence.swift" "$src/LiveRegistrationBoundary.swift" "$src/StairScanCapture.swift" "$src/StoreyPlanPage.swift" \
     "$src/WalkthroughSegments.swift" "$src/WalkthroughArea.swift" "$src/VisitBuilding.swift" \
     "$tests/WalkthroughSegmentsRegression.swift" -o "$build/test"
 mkdir "$build/home"

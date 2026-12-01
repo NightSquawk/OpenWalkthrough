@@ -5,6 +5,8 @@ import UIKit
 import simd
 
 struct SavedMeshView: View {
+    static let title = "Original LiDAR mesh"
+    static let detail = "The OBJ preserves the geometry at the end of capture, including any walls shifted between passes."
     let url: URL
 
     var body: some View {

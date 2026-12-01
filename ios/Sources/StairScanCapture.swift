@@ -46,8 +46,10 @@ struct StairCaptureDocument: Codable, Sendable {
     let version: Int
     let plan: FloorPlan
     let path: StairCameraPath
+    let lastTrustedFrameID: Int?
 
-    init(plan: FloorPlan, path: StairCameraPath) {
+    init(plan: FloorPlan, path: StairCameraPath, lastTrustedFrameID: Int? = nil) {
+        self.lastTrustedFrameID = lastTrustedFrameID
         self.version = 1
         self.plan = plan
         self.path = path
@@ -65,6 +67,11 @@ struct StairCaptureDocument: Codable, Sendable {
         guard document.version == 1, document.path.samples.count <= 96_000,
               document.path.breaks.allSatisfy({ document.path.samples.indices.contains($0) }) else {
             throw CocoaError(.fileReadCorruptFile)
+        }
+        if let boundary = try LiveRegistrationBoundary.read(in: directory) {
+            // During termination the most recent on-disk stair checkpoint may still include the jump.
+            guard document.lastTrustedFrameID == boundary.lastTrustedFrameID,
+                  document.path.samples.allSatisfy({ $0.time <= boundary.previousTimestamp }) else { return nil }
         }
         return document
     }
@@ -135,7 +142,7 @@ struct StairScanCapture: Sendable {
         return (elevations.max() ?? 0) - (elevations.min() ?? 0) >= 1.85
     }
 
-    func document(base: FloorPlan) -> StairCaptureDocument {
+    func document(base: FloorPlan, lastTrustedFrameID: Int? = nil) -> StairCaptureDocument {
         let walls = base.features.filter { $0.kind == .wall }.compactMap(\.bottomY)
         let floorYs = floors.values.filter { $0.observations >= 2 }.map(\.value.elevation) + base.floorPolygons.map(\.elevation)
         let endFloor = path.samples.last.flatMap { pose in
@@ -156,7 +163,7 @@ struct StairScanCapture: Sendable {
             a.value.revision == b.value.revision ? a.key.uuidString < b.key.uuidString : a.value.revision > b.value.revision
         }.compactMap { $0.value.observations >= 2 ? $0.value.value : nil }
         let merged = StairScanSnapshot.merging(base: base, prior: prior, floors: stableFloors)
-        return StairCaptureDocument(plan: merged, path: path)
+        return StairCaptureDocument(plan: merged, path: path, lastTrustedFrameID: lastTrustedFrameID)
     }
 }
 
@@ -164,13 +171,14 @@ struct StairScanSnapshot: Sendable {
     let plan: FloorPlan
     let evidence: StairEvidence.Map
 
-    init(document: StairCaptureDocument, fallbackPlan: FloorPlan? = nil) {
-        let storedPlan = document.plan
-        if let fallbackPlan {
-            plan = Self.merging(base: fallbackPlan, prior: storedPlan.features, floors: storedPlan.floorPolygons)
-        } else { plan = storedPlan }
-        evidence = StairEvidence.analyze(floors: plan.floorPolygons.map { .init(outline: $0.outline, elevation: $0.elevation) },
-                                         stairs: plan.features.compactMap(\.measuredStair), path: document.path.continuousLegs)
+    init(document: StairCaptureDocument) {
+        plan = document.plan
+        evidence = Self.evidence(for: plan, path: document.path)
+    }
+
+    static func evidence(for plan: FloorPlan, path: StairCameraPath) -> StairEvidence.Map {
+        StairEvidence.analyze(floors: plan.floorPolygons.map { .init(outline: $0.outline, elevation: $0.elevation) },
+                              stairs: plan.features.compactMap(\.measuredStair), path: path.continuousLegs)
     }
 
     /// Apply edits against the original reference namespace. In particular, a hidden original ID stays hidden.
@@ -207,10 +215,21 @@ struct StairScanSnapshot: Sendable {
     }
 
     static func load(in directory: URL, fallbackPlan: FloorPlan?) throws -> Self {
+        Self(document: try loadDocument(in: directory, fallbackPlan: fallbackPlan))
+    }
+
+    static func loadDocument(in directory: URL, fallbackPlan: FloorPlan?) throws -> StairCaptureDocument {
         try Task.checkCancellation()
-        if let document = try StairCaptureDocument.read(in: directory) { return Self(document: document, fallbackPlan: fallbackPlan) }
+        if let document = try StairCaptureDocument.read(in: directory) {
+            guard let fallbackPlan else { return document }
+            let merged = merging(base: fallbackPlan, prior: document.plan.features, floors: document.plan.floorPolygons)
+            return StairCaptureDocument(plan: merged, path: document.path, lastTrustedFrameID: document.lastTrustedFrameID)
+        }
         let empty = FloorPlan(features: [])
         var measured = fallbackPlan ?? empty
+        if try LiveRegistrationBoundary.read(in: directory) != nil {
+            return StairCaptureDocument(plan: measured, path: StairCameraPath())
+        }
         if fallbackPlan == nil || measured.floorPolygons.isEmpty || measured.features.contains(where: { $0.isStair && $0.identifier == nil }) {
             if let archive = try? boundedDecode(CapturedRoom.self, at: directory.appending(path: "CapturedRoom.json"), limit: 16 << 20) {
                 let captured = FloorPlan(room: archive)
@@ -220,7 +239,7 @@ struct StairScanSnapshot: Sendable {
         let elevations = measured.floorPolygons.map(\.elevation)
         let needsPoses = measured.features.contains(where: { $0.measuredStair != nil }) || (elevations.max() ?? 0) - (elevations.min() ?? 0) >= 1.85
         let path = needsPoses ? try legacyPath(in: directory.appending(path: "raw")) : StairCameraPath()
-        return Self(document: StairCaptureDocument(plan: measured, path: path))
+        return StairCaptureDocument(plan: measured, path: path)
     }
 
     fileprivate static func merging(base: FloorPlan, prior: [FloorPlan.Feature], floors: [FloorPlan.FloorPolygon]) -> FloorPlan {

@@ -6,26 +6,6 @@ import Foundation
 import ImageIO
 import simd
 
-struct RGBDKeyframe: Codable, Sendable {
-    let id: Int
-    let timestamp: Double
-    let imageWidth: Int
-    let imageHeight: Int
-    let depthWidth: Int
-    let depthHeight: Int
-    let fx: Float
-    let fy: Float
-    let cx: Float
-    let cy: Float
-    let cameraToWorld: [Float]
-    let imageFile: String
-    let depthFile: String
-    let confidenceFile: String?
-    var peopleMaskFile: String? = nil
-    var peopleMaskWidth: Int? = nil
-    var peopleMaskHeight: Int? = nil
-}
-
 struct RGBDStats: Codable, Sendable {
     fileprivate(set) var offered = 0
     fileprivate(set) var written = 0
@@ -67,6 +47,7 @@ final class RGBDRecorder: @unchecked Sendable {
     }
 
     private struct WrittenFrame {
+        let record: RGBDKeyframe
         let bytes: Int64
         let coverage: LiveCoverageFrame?
     }
@@ -109,7 +90,10 @@ final class RGBDRecorder: @unchecked Sendable {
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    init(directory: URL) throws {
+    private let onCommit: (@Sendable (RGBDKeyframe) -> Void)?
+
+    init(directory: URL, onCommit: (@Sendable (RGBDKeyframe) -> Void)? = nil) throws {
+        self.onCommit = onCommit
         self.directory = directory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         guard try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty else {
@@ -227,6 +211,7 @@ final class RGBDRecorder: @unchecked Sendable {
             }
             if let failure, counters.issue == nil { counters.issue = failure }
         }
+        if let record = committed?.record { onCommit?(record) }
         if let coverage = committed?.coverage {
             sample.coverageWorker?.submitCommitted(coverage) { Self.coverageLuminance(sample.image) }
         }
@@ -322,7 +307,7 @@ final class RGBDRecorder: @unchecked Sendable {
                 requiresPeopleMask: sample.coverageRequiresPeopleMask || sample.peopleMask != nil
             )
         }
-        return WrittenFrame(bytes: bytes, coverage: coverage)
+        return WrittenFrame(record: record, bytes: bytes, coverage: coverage)
     }
 
     private static func coverageLuminance(_ image: CVPixelBuffer) -> LiveCoverageRaster? {

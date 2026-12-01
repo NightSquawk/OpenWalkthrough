@@ -675,7 +675,11 @@ private struct SurfaceAngleSheet: View {
         }
         .task {
             guard angles == nil else { return }
-            angles = try? await photoViewerRead { try SurfacePhotoAngles.find(in: raw, world: world) }
+            do {
+                angles = try await photoViewerRead { try SurfacePhotoAngles.find(in: raw, world: world) }
+            } catch {
+                if !Task.isCancelled { angles = [] }
+            }
         }
     }
 }

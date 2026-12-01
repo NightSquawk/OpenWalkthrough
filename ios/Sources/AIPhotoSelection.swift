@@ -79,11 +79,26 @@ enum AIPhotoReviewMode: Sendable {
 }
 
 struct AIPhotoSelection: Sendable {
+    struct Registration: Equatable, Sendable {
+        struct Changed: LocalizedError {
+            var errorDescription: String? { "Scan alignment changed. Prepare a new photo selection to review the updated locations." }
+        }
+
+        private let generation: URL?
+        private let boundary: LiveRegistrationBoundary?
+
+        init(in directory: URL) throws {
+            generation = try RegistrationLocation.current(in: directory)
+            boundary = try LiveRegistrationBoundary.read(in: directory)
+        }
+    }
+
     static let maxTiles = 12
     static let maxJPEGBytes = 100_000
     static let maxLongEdge = 768
     let recordedCount: Int
     let tiles: [AIPhotoTile]
+    let registration: Registration
     /// Snapshot used to validate a suggested fixture against the same measured geometry after review.
     let plan: FloorPlan?
     var byteCount: Int { tiles.reduce(0) { $0 + $1.jpeg.count } }
@@ -91,6 +106,7 @@ struct AIPhotoSelection: Sendable {
     private static let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
     private struct Metadata: Decodable {
         var id: Int?
+        var timestamp: Double?
         let imageFile: String
         var imageWidth: Int?
         var imageHeight: Int?
@@ -125,7 +141,16 @@ struct AIPhotoSelection: Sendable {
     /// belong to the original geometry, even if the drawing has since been translated.
     static func measuredPlan(original: FloorPlan?, directory: URL) -> FloorPlan? {
         guard let original else { return nil }
-        let edits = PlanEditStore.load(original: original, directory: directory)
+        return measuredPlan(original, edits: PlanEditStore.load(original: original, directory: directory))
+    }
+
+    static func measuredPlan(for scan: SavedScan) throws -> FloorPlan? {
+        guard let plan = try SavedAlignmentPlan.effectivePlan(for: scan) else { return nil }
+        guard let captured = scan.floorPlan else { return plan }
+        return measuredPlan(plan, edits: PlanEditStore.load(original: captured, directory: scan.directory))
+    }
+
+    private static func measuredPlan(_ original: FloorPlan, edits: PlanEditSnapshot) -> FloorPlan {
         guard edits.hasEdits else { return original }
         let visible = zip(edits.effectivePlan.features, edits.effectivePlan.referenceIDs).compactMap { feature, reference in
             reference.map { ($0, feature) }
@@ -148,11 +173,21 @@ struct AIPhotoSelection: Sendable {
         return FloorPlan(features: features, floorPolygons: original.floorPolygons, referenceIDs: references)
     }
 
-    /// Builds the complete bounded request locally. No network or writes to the recording.
+    static func prepare(for scan: SavedScan, mode: AIPhotoReviewMode) throws -> Self {
+        let registration = try Registration(in: scan.directory)
+        return try prepare(raw: scan.rawURL, plan: measuredPlan(for: scan), mode: mode, registration: registration)
+    }
+
     static func prepare(raw: URL, plan: FloorPlan?, mode: AIPhotoReviewMode = .walkthrough) throws -> Self {
+        try prepare(raw: raw, plan: plan, mode: mode, registration: Registration(in: raw.deletingLastPathComponent()))
+    }
+
+    /// Builds the complete bounded request locally. The preview, poses, and measured plan share one generation.
+    private static func prepare(raw: URL, plan: FloorPlan?, mode: AIPhotoReviewMode, registration: Registration) throws -> Self {
         let values = try raw.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard values.isDirectory == true, values.isSymbolicLink != true else { throw CocoaError(.fileReadInvalidFileName) }
         let timeline = try WalkthroughAreaTimeline.load(in: raw.deletingLastPathComponent())
+        let poses = try SavedRegistrationPoses.load(raw: raw)
         let roomHints = PhotoRoomHint(directory: raw.deletingLastPathComponent(), plan: plan)
         let files = try FileManager.default.contentsOfDirectory(at: raw, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
         var framesByID: [Int: Frame] = [:]
@@ -167,19 +202,29 @@ struct AIPhotoSelection: Sendable {
                   let photo = child(entry.imageFile, in: raw), ["jpeg", "jpg"].contains(photo.pathExtension.lowercased()) else { continue }
             guard recordedIDs.insert(id).inserted else { duplicateIDs.insert(id); continue }
             guard regular(photo, maxBytes: 24 * 1024 * 1024) else { continue }
-            framesByID[id] = Frame(photo: InspectionFrame(id: id, url: photo), metadata: entry, pose: Pose(entry.cameraToWorld),
+            // Old image-only metadata may lack a clock. Keep its photo available with the capture label.
+            let matrix: [Float]?
+            if poses.hasPublishedReport {
+                if let timestamp = entry.timestamp, let original = entry.cameraToWorld, entry.id == id {
+                    matrix = poses.admittedPose(id: id, timestamp: timestamp, cameraToWorld: original)
+                } else { matrix = nil }
+            } else { matrix = entry.cameraToWorld }
+            framesByID[id] = Frame(photo: InspectionFrame(id: id, url: photo), metadata: entry, pose: Pose(matrix),
                                    area: timeline.area(at: id), spatialSource: .init(metadata: url, bytes: data, image: photo))
         }
         for id in duplicateIDs { framesByID.removeValue(forKey: id) }
         let frames = framesByID.values.sorted { $0.photo.id < $1.photo.id }
         var tiles: [AIPhotoTile] = []
-        let candidateRegions = mode == .walkthrough ? try ConditionPhotoReview.analyze(raw: raw, plan: plan).candidates : []
+        let candidateRegions: [ConditionCandidate]
+        if mode == .walkthrough, let plan {
+            candidateRegions = try ConditionPhotoReview.analyze(raw: raw, plan: plan, poses: poses).candidates
+        } else { candidateRegions = [] }
         for candidate in candidateRegions {
             try Task.checkCancellation()
             guard let frame = framesByID[candidate.frame.id] else { continue }
             // Include neighboring material so the reviewer can tell a blemish from a pattern, shadow or edge.
             let rect = candidate.region.insetBy(dx: -candidate.region.width * 0.65, dy: -candidate.region.height * 0.65).intersection(unit)
-            guard var image = autoreleasepool(invoking: { tile(frame, rect: rect, pin: candidate.pin, ordinal: tiles.count, plan: plan, roomHints: roomHints) }) else { continue }
+            guard var image = autoreleasepool(invoking: { tile(frame, rect: rect, pin: candidate.pin, ordinal: tiles.count, plan: plan, roomHints: roomHints, poses: poses) }) else { continue }
             image.measuredSurfaceRegion = candidate.region
             tiles.append(image)
             if tiles.count == 4 { break }
@@ -204,14 +249,15 @@ struct AIPhotoSelection: Sendable {
                 try Task.checkCancellation()
                 available.remove(choice.index)
                 guard choice.newArea || choice.score > 0,
-                      let image = autoreleasepool(invoking: { tile(frames[choice.index], rect: unit, pin: nil, ordinal: tiles.count, plan: plan, roomHints: roomHints) }) else { continue }
+                      let image = autoreleasepool(invoking: { tile(frames[choice.index], rect: unit, pin: nil, ordinal: tiles.count, plan: plan, roomHints: roomHints, poses: poses) }) else { continue }
                 tiles.append(image)
                 overviews.append(choice.index)
                 break
             }
             if priorCount == tiles.count { break }
         }
-        return Self(recordedCount: recordedIDs.count, tiles: tiles, plan: plan)
+        guard try Registration(in: raw.deletingLastPathComponent()) == registration else { throw Registration.Changed() }
+        return Self(recordedCount: recordedIDs.count, tiles: tiles, registration: registration, plan: plan)
     }
 
     private static func distance(_ frames: [Frame], _ a: Int, _ b: Int) -> Float {
@@ -248,7 +294,7 @@ struct AIPhotoSelection: Sendable {
     }
 
     private static func tile(_ frame: Frame, rect: CGRect, pin: InspectionPin?, ordinal: Int, plan: FloorPlan?,
-                             roomHints: PhotoRoomHint) -> AIPhotoTile? {
+                             roomHints: PhotoRoomHint, poses: SavedRegistrationPoses) -> AIPhotoTile? {
         guard !rect.isEmpty, rect.width.isFinite, rect.height.isFinite, personFree(frame, rect: rect),
               let source = CGImageSourceCreateWithURL(frame.photo.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetType(source) as String? == UTType.jpeg.identifier,
@@ -282,7 +328,7 @@ struct AIPhotoSelection: Sendable {
             for quality in [0.8, 0.62, 0.44] {
                 guard let jpeg = image.jpegData(compressionQuality: quality), jpeg.count <= maxJPEGBytes else { continue }
                 let raw = frame.photo.url.deletingLastPathComponent()
-                let measured = PhotoSpatialEvidence.frame(frameID: frame.photo.id, raw: raw, source: frame.spatialSource)
+                let measured = PhotoSpatialEvidence.frame(frameID: frame.photo.id, raw: raw, source: frame.spatialSource, poses: poses)
                 let fixtures = measured.map { PhotoSpatialEvidence.candidates(frame: $0, region: actual, plan: plan) } ?? []
                 let hint = frame.area.room.isEmpty ? measured.flatMap { roomHints.label(frame: $0, region: actual) } : nil
                 return AIPhotoTile(id: String(format: "V%02d", ordinal + 1), jpeg: jpeg, frame: frame.photo,

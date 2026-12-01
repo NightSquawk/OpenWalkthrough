@@ -59,6 +59,60 @@ import PDFKit
         let pdf = try single.pdf(for: older, furnished: false), originalPDF = try older.preparePDF(showFurniture: false)
         precondition(legacy.issue == nil && single.pages.isEmpty && pdf != nil && pdf == originalPDF)
         print("PASS saved and recovered level selection, original/edited/furnished exports, searchable stair directions, immutable capture, corrupt-sidecar and single-floor compatibility")
+        try await alignedStairs(wall: walls[0], stair: stair, floor: floors[0])
+    }
+
+    @MainActor private static func alignedStairs(wall: FloorPlan.Feature, stair: FloorPlan.Feature, floor: FloorPlan.FloorPolygon) async throws {
+        let original = FloorPlan(features: [wall, stair], floorPolygons: [floor])
+        let scan = SavedScan(id: UUID(), date: .now, triangles: 0, floorPlan: original, issue: nil)
+        let files = FileManager.default
+        try files.createDirectory(at: scan.directory, withIntermediateDirectories: true)
+        defer {
+            try? files.removeItem(at: scan.directory)
+            try? files.removeItem(at: URL.cachesDirectory.appending(path: "StoreyPlans-v1").appending(path: scan.id.uuidString))
+        }
+        var path = StairCameraPath()
+        for index in 0..<40 {
+            let time = Double(index) * 0.4
+            let progress = min(1, max(0, (time - 3.2) / 8))
+            path.append(.init(time: time, x: 4 * progress + max(0, time - 11.2) * 0.3, y: 1.5 + 2.8 * progress, z: 0.5))
+        }
+        try StairCaptureDocument(plan: original, path: path).save(in: scan.directory)
+        let outline = floor.outline.map { CGPoint(x: $0.x > 0 ? $0.x + 0.2 : $0.x, y: $0.y) }
+        let adjusted = FloorPlan(features: original.features, floorPolygons: [.init(outline: outline, elevation: floor.elevation)])
+        func publish(excluded: Int, corrected: Int) throws {
+            let id = UUID(), folder = RegistrationLocation.generation(id, in: scan.directory)
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            let alignment = SavedAlignmentPlan(version: 1, scanID: scan.id, originalFingerprint: try SavedAlignmentPlan.fingerprint(original),
+                                              plan: adjusted, correctedWalls: ["W1"], uncertainWalls: [], confirmedJumps: 0,
+                                              correctedFrames: corrected, excludedFrames: excluded, conflictingReturns: 0, reviewedFrameCount: 40)
+            try JSONEncoder().encode(alignment).write(to: folder.appending(path: "FloorAlignment.json"))
+            try files.createDirectory(at: scan.rawURL, withIntermediateDirectories: true)
+            try RegistrationLocation.publish(id, in: scan.directory, sourceIdentity: RegistrationRepair.source(scan.rawURL).identity)
+        }
+        try publish(excluded: 0, corrected: 0)
+        let stable = try await SavedFloorMaps.load(for: scan)
+        let known = try unwrap(stable.drawing(for: scan, edits: nil))
+        precondition(known.pages[0].plan.floorPolygons.map(\.outline) == [outline])
+        precondition(known.evidence?.levels.map(\.status) == [.measured, .traversed])
+        let knownPDF = try unwrap(known.pdf(for: scan, furnished: false))
+        let edits = try PlanEditStore.save(original: original, directory: scan.directory, expectedToken: "original",
+                                          changes: [wall.identifier!.uuidString: PlanFeatureEdit(isHidden: true)])
+        for (excluded, corrected) in [(8, 0), (0, 8)] {
+            try publish(excluded: excluded, corrected: corrected)
+            let maps = try await SavedFloorMaps.load(for: scan)
+            let aligned = try unwrap(maps.drawing(for: scan, edits: nil))
+            precondition(aligned.pages[0].plan.floorPolygons.map(\.outline) == [outline])
+            precondition(aligned.evidence?.levels.map(\.status) == [.measured, .suggested] && aligned.evidence?.links.first?.isConfirmed == false)
+            let alignedPDF = try unwrap(aligned.pdf(for: scan, furnished: false))
+            precondition(alignedPDF != knownPDF && PDFDocument(url: alignedPDF)?.string?.contains("Possible level") == true)
+            let captured = try unwrap(maps.drawing(for: scan, edits: edits, captured: true))
+            precondition(captured.pages[0].plan.floorPolygons.map(\.outline) == [floor.outline] && captured.evidence?.levels.last?.status == .traversed)
+            let manual = try unwrap(maps.drawing(for: scan, edits: edits))
+            precondition(manual.pages[0].plan.floorPolygons.map(\.outline) == [floor.outline] && !manual.plan.referenceIDs.contains("W1"))
+            precondition(manual.evidence?.levels.last?.status == .suggested && manual.evidence?.links.first?.isConfirmed == false)
+        }
+        print("PASS adjusted floor polygons, unchanged trajectory, quarantined and corrected stair evidence, original/manual selection and aligned PDF cache")
     }
 
     static func unwrap<T>(_ item: T?) throws -> T {

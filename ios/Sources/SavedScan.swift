@@ -20,7 +20,12 @@ struct SavedScan: Codable, Identifiable, Sendable {
     var coveragePhotoOutput: URL { directory.appending(path: "PhotoModel-Coverage-v2", directoryHint: .isDirectory) }
     var detailPhotoOutput: URL { directory.appending(path: "PhotoModel-Detail-v3", directoryHint: .isDirectory) }
     var multiViewPhotoOutput: URL { directory.appending(path: "PhotoModel-MultiView-v4", directoryHint: .isDirectory) }
+    private var registeredPhotoOutput: URL? {
+        do { return try RegistrationLocation.modelGeneration(in: directory)?.appending(path: "PhotoModel") }
+        catch { return directory.appending(path: ".unavailable-registered-model") }
+    }
     var photoOutput: URL {
+        if let registeredPhotoOutput { return registeredPhotoOutput }
         if FileManager.default.fileExists(atPath: multiViewPhotoOutput.appending(path: "Room.glb").path) {
             return multiViewPhotoOutput
         }
@@ -38,11 +43,6 @@ struct SavedScan: Codable, Identifiable, Sendable {
     var photoModelURL: URL { photoOutput.appending(path: "Room.glb") }
     var pointCloudURL: URL { photoOutput.appending(path: "Depth.ply") }
     var hasRecording: Bool { (recordedFrames ?? 0) > 0 }
-    var canRebuildPhotoMesh: Bool {
-        let files = FileManager.default
-        return hasRecording && triangles > 0 && files.fileExists(atPath: meshURL.path)
-            && files.fileExists(atPath: photoOutput.path) && !files.fileExists(atPath: photoModelURL.path)
-    }
 
     static func beginRecording(id: UUID) throws -> URL {
         let files = FileManager.default
@@ -77,7 +77,7 @@ struct SavedScan: Codable, Identifiable, Sendable {
         var file = original
         if !rescanWallIDs.isEmpty {
             // A marked PDF is a derivative of this revision. Keep the captured PDF and unmarked exports available.
-            let key = SHA256.hash(data: Data(rescanWallIDs.sorted().joined(separator: ",").utf8))
+            let key = SHA256.hash(data: Data(("v2:" + rescanWallIDs.sorted().joined(separator: ",")).utf8))
                 .map { String(format: "%02x", $0) }.joined()
             let folder = URL.cachesDirectory.appending(path: "WallRescanPlans", directoryHint: .isDirectory)
                 .appending(path: id.uuidString).appending(path: revision).appending(path: key)

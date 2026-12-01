@@ -40,7 +40,7 @@ struct AIReviewSuggestion: Codable, Identifiable, Sendable {
     let sourceFile: String?
     let region: CGRect // Normalized top-left coordinates in the original sensor image.
     let rotatedClockwise: Bool
-    let pin: InspectionPin?
+    var pin: InspectionPin?
     let category: String
     let observation: String
     var area: WalkthroughArea? = nil
@@ -54,10 +54,12 @@ struct AIReviewSuggestion: Codable, Identifiable, Sendable {
         return AIPhotoContext(area: area, roomHint: roomHint).areaSummary
     }
 
-    var withoutInheritedRoomHint: Self {
+    var withoutSpatialAssociations: Self {
         var copy = self
         copy.roomHint = nil
         copy.mappedRoom = nil
+        copy.fixture = nil
+        copy.pin = nil
         return copy
     }
 
@@ -88,37 +90,53 @@ struct AIReviewSuggestion: Codable, Identifiable, Sendable {
     }
 }
 
-/// Resolves older receipts locally, retaining the location and fixture facts they actually recorded.
+/// Rechecks spatial claims against a new registration while retaining the recorded image and capture label.
 struct AIReviewCurrentContext: Sendable {
     let image: AIPhotoContext
     let located: PhotoSpatialEvidence.Fixture?
+    let pin: InspectionPin?
+    let mappedRoom: AIReviewMappedRoom?
 
     static func load(for suggestion: AIReviewSuggestion, reviewVersion: Int, directory: URL, raw: URL, plan: FloorPlan?,
-                     roomHints: PhotoRoomHint? = nil) throws -> Self? {
-        guard reviewVersion == 1 || reviewVersion == 2 else { return nil }
+                     roomHints: PhotoRoomHint? = nil, poses: SavedRegistrationPoses? = nil) throws -> Self? {
+        guard (1...3).contains(reviewVersion) else { return nil }
+        let poses = try poses ?? SavedRegistrationPoses.load(raw: raw)
+        let registered = poses.hasPublishedReport
+        guard reviewVersion < 3 || registered else { return nil }
         let area: WalkthroughArea
         if reviewVersion == 1 {
             area = try WalkthroughAreaTimeline.load(in: directory).area(at: suggestion.frameNumber)
         } else {
             area = suggestion.area ?? WalkthroughArea()
         }
-        var image = AIPhotoContext(area: area, fixtures: suggestion.fixture.map { [$0] } ?? [])
-        var located = suggestion.fixture
-        if (reviewVersion == 1 || area.room.isEmpty), let plan,
-           let frame = PhotoSpatialEvidence.frame(frameID: suggestion.frameNumber, raw: raw),
+        var located = registered ? nil : suggestion.fixture
+        var image = AIPhotoContext(area: area, fixtures: located.map { [$0] } ?? [])
+        var pin = registered ? nil : suggestion.pin
+        var mappedRoom: AIReviewMappedRoom?
+        if (registered || reviewVersion == 1 || area.room.isEmpty), let plan,
+           let frame = PhotoSpatialEvidence.frame(frameID: suggestion.frameNumber, raw: raw, poses: poses),
            suggestion.sourceFile == nil || suggestion.sourceFile == frame.record.imageFile {
-            if area.room.isEmpty {
-                let hints = roomHints ?? PhotoRoomHint(directory: directory, plan: plan)
+            let hints = roomHints ?? PhotoRoomHint(directory: directory, plan: plan)
+            if registered {
+                let finding = hints.finding(frame: frame, region: suggestion.region)
+                if area.room.isEmpty { image.roomHint = finding?.label }
+                mappedRoom = AIReviewMappedRoom(finding: finding, in: plan)
+                if suggestion.pin != nil {
+                    pin = ConditionPhotoReview.surfacePin(frame: frame, region: suggestion.region, plan: plan)
+                }
+            } else if area.room.isEmpty {
                 image.roomHint = hints.labelForFinding(frame: frame, region: suggestion.region)
             }
-            if reviewVersion == 1 {
+            if registered || reviewVersion == 1 {
                 image.fixtures = PhotoSpatialEvidence.candidates(frame: frame, region: suggestion.region, plan: plan)
                 if !image.fixtures.isEmpty {
-                    located = PhotoSpatialEvidence.locatedFixture(frame: frame, region: suggestion.region, plan: plan)
+                    let match = PhotoSpatialEvidence.locatedFixture(frame: frame, region: suggestion.region, plan: plan)
+                    // A finding about a named fixture cannot silently move to a different fixture.
+                    if reviewVersion == 1 || suggestion.fixture == match { located = match }
                 }
             }
         }
-        return Self(image: image, located: located)
+        return Self(image: image, located: located, pin: pin, mappedRoom: mappedRoom)
     }
 
     func applying(to suggestion: AIReviewSuggestion) -> AIReviewSuggestion {
@@ -126,7 +144,8 @@ struct AIReviewCurrentContext: Sendable {
         updated.area = image.area
         updated.roomHint = image.roomHint
         updated.fixture = located
-        updated.mappedRoom = nil
+        updated.pin = pin
+        updated.mappedRoom = mappedRoom
         return updated
     }
 }
@@ -229,8 +248,13 @@ enum AIReviewFailure: LocalizedError {
 
     func submit(scanID: UUID, directory: URL, recordedCount: Int, tiles: [AIPhotoTile], model: String,
                 replacingAttempt: UUID?, replaceCompleted: Bool = false, plan: FloorPlan? = nil,
+                registration: AIPhotoSelection.Registration? = nil,
                 request: ([AIInspectionImage]) async throws -> [AIInspectionFinding]) async throws -> AIReviewRecord {
         guard !active.contains(scanID) else { throw AIReviewFailure.busy }
+        guard let raw = tiles.first?.frame.url.deletingLastPathComponent() else { throw AIReviewFailure.cache }
+        let sourceDirectory = raw.deletingLastPathComponent()
+        let current = try AIPhotoSelection.Registration(in: sourceDirectory)
+        if let registration, registration != current { throw AIPhotoSelection.Registration.Changed() }
         let old = try read(from: directory, scanID: scanID)
         guard old?.suggestions == nil || replaceCompleted, pendingSaves[scanID] == nil,
               old?.latestAttempt == replacingAttempt else { throw AIReviewFailure.previousResult }
@@ -253,12 +277,14 @@ enum AIReviewFailure: LocalizedError {
         let findings = try await request(images)
         receipt.suggestions = try await Task.detached(priority: .userInitiated) {
             let hints = PhotoRoomHint(directory: directory, plan: plan)
+            let loaded = try? SavedRegistrationPoses.load(raw: raw)
+            let poses = (try? AIPhotoSelection.Registration(in: sourceDirectory)) == current ? loaded : nil
             return try findings.enumerated().compactMap { index, finding -> AIReviewSuggestion? in
                 guard let tile = tiles.first(where: { $0.id == finding.tileID }) else { throw AIReviewFailure.cache }
                 let region = tile.originalRegion(for: finding.region)
                 let measured = tile.spatialSource.flatMap { source -> RoomPhotoCompiler.Frame? in
-                    guard plan != nil,
-                          let frame = PhotoSpatialEvidence.frame(frameID: tile.frame.id, raw: tile.frame.url.deletingLastPathComponent(), source: source),
+                    guard plan != nil, let poses,
+                          let frame = PhotoSpatialEvidence.frame(frameID: tile.frame.id, raw: raw, source: source, poses: poses),
                           frame.record.imageFile == tile.frame.url.lastPathComponent else { return nil }
                     return frame
                 }
@@ -272,8 +298,14 @@ enum AIReviewFailure: LocalizedError {
                 }
                 let room = measured.flatMap { hints.finding(frame: $0, region: region) }
                 let roomHint = tile.context.area.room.isEmpty ? room?.label : nil
+                var pin: InspectionPin?
+                if fixture == nil, let poses, let originalPin = tile.surfacePin(for: region) {
+                    if poses.hasPublishedReport, let measured, let plan {
+                        pin = ConditionPhotoReview.surfacePin(frame: measured, region: region, plan: plan)
+                    } else if !poses.hasPublishedReport { pin = originalPin }
+                }
                 return AIReviewSuggestion(id: "ai-\(attempt.uuidString)-\(index)", frameNumber: tile.frame.id, sourceFile: tile.frame.url.lastPathComponent,
-                                          region: region, rotatedClockwise: tile.rotatedClockwise, pin: fixture == nil ? tile.surfacePin(for: region) : nil,
+                                          region: region, rotatedClockwise: tile.rotatedClockwise, pin: pin,
                                           category: finding.category, observation: finding.observation, area: tile.context.area,
                                           roomHint: roomHint, fixture: fixture, mappedRoom: AIReviewMappedRoom(finding: room, in: plan))
             }
@@ -489,13 +521,12 @@ private struct AIPhotoReviewContent: View {
         preparing = true; error = nil
         previewedAttempt = receipt?.latestAttempt
         excluded.removeAll()
-        let raw = scan.rawURL, original = scan.floorPlan, mode = store.mode, directory = scan.directory
+        let source = scan, mode = store.mode
         Task {
             defer { preparing = false }
             do {
                 selection = try await Task.detached(priority: .userInitiated) {
-                    let plan = AIPhotoSelection.measuredPlan(original: original, directory: directory)
-                    return try AIPhotoSelection.prepare(raw: raw, plan: plan, mode: mode)
+                    try AIPhotoSelection.prepare(for: source, mode: mode)
                 }.value
             }
             catch { self.error = error.localizedDescription }
@@ -510,7 +541,8 @@ private struct AIPhotoReviewContent: View {
             do {
                 receipt = try await store.submit(scanID: scan.id, directory: scan.directory, recordedCount: selection.recordedCount,
                                                  tiles: tiles, model: configured.model, replacingAttempt: previous,
-                                                 replaceCompleted: replacing, plan: selection.plan) { images in
+                                                 replaceCompleted: replacing, plan: selection.plan,
+                                                 registration: selection.registration) { images in
                     try await AIInspectionClient().review(baseURL: url, model: configured.model, apiKey: configured.apiKey, images: images)
                 }
                 self.selection = nil
@@ -532,7 +564,8 @@ private struct AIReviewFindingList: View {
     let suggestions: [AIReviewSuggestion]
     let emptyReview: Bool
     let saved: () -> Void
-    @State private var legacyContexts: [String: Result<AIReviewCurrentContext?, Error>] = [:]
+    @State private var contexts: [String: Result<AIReviewCurrentContext?, Error>] = [:]
+    @State private var pinPlan: FloorPlan?
 
     var body: some View {
         Section("Suggested areas") {
@@ -540,14 +573,12 @@ private struct AIReviewFindingList: View {
                 Text(emptyReview ? "No suggestions met the review criteria in the selected images." : "All suggestions have been reviewed here.")
             }
             ForEach(suggestions) { suggestion in
-                if reviewVersion >= 3 {
-                    row(suggestion)
-                } else if let result = legacyContexts[suggestion.id] {
+                if let result = contexts[suggestion.id] {
                     switch result {
                     case .success(let context):
-                        row(context?.applying(to: suggestion) ?? suggestion.withoutInheritedRoomHint, context: context)
+                        row(context?.applying(to: suggestion) ?? suggestion, context: context)
                     case .failure(let error):
-                        row(suggestion.withoutInheritedRoomHint, issue: error.localizedDescription)
+                        row(suggestion.withoutSpatialAssociations, issue: error.localizedDescription)
                     }
                 } else {
                     ProgressView("Checking \(suggestion.category.lowercased()) location…")
@@ -555,26 +586,36 @@ private struct AIReviewFindingList: View {
             }
         }
         .task(id: suggestions.map(\.id)) {
-            guard reviewVersion < 3, !suggestions.isEmpty else { return }
-            let directory = scan.directory, raw = scan.rawURL, original = scan.floorPlan
+            guard !suggestions.isEmpty else { return }
+            let directory = scan.directory, raw = scan.rawURL, source = scan
             let items = suggestions, version = reviewVersion
             let results = await Task.detached(priority: .userInitiated) {
-                let plan = AIPhotoSelection.measuredPlan(original: original, directory: directory)
-                let hints = PhotoRoomHint(directory: directory, plan: plan)
-                return Dictionary(uniqueKeysWithValues: items.map { item in
-                    (item.id, Result {
-                        try AIReviewCurrentContext.load(for: item, reviewVersion: version,
-                                                        directory: directory, raw: raw, plan: plan, roomHints: hints)
+                typealias Context = Result<AIReviewCurrentContext?, Error>
+                do {
+                    let poses = try SavedRegistrationPoses.load(raw: raw)
+                    if version >= 3, !poses.hasPublishedReport {
+                        return (source.floorPlan, Dictionary(uniqueKeysWithValues: items.map { ($0.id, Context.success(nil)) }))
+                    }
+                    let plan = try AIPhotoSelection.measuredPlan(for: source)
+                    let hints = PhotoRoomHint(directory: directory, plan: plan)
+                    let contexts = Dictionary(uniqueKeysWithValues: items.map { item in
+                        (item.id, Context {
+                            try AIReviewCurrentContext.load(for: item, reviewVersion: version, directory: directory,
+                                                            raw: raw, plan: plan, roomHints: hints, poses: poses)
+                        })
                     })
-                })
+                    return (poses.hasPublishedReport ? plan : source.floorPlan, contexts)
+                } catch {
+                    return (nil, Dictionary(uniqueKeysWithValues: items.map { ($0.id, Context.failure(error)) }))
+                }
             }.value
-            if !Task.isCancelled { legacyContexts = results }
+            if !Task.isCancelled { (pinPlan, contexts) = results }
         }
     }
 
     private func row(_ suggestion: AIReviewSuggestion, context: AIReviewCurrentContext? = nil, issue: String? = nil) -> some View {
         NavigationLink {
-            AIReviewEvidenceView(scan: scan, visitID: visitID, suggestion: suggestion, currentContext: context,
+            AIReviewEvidenceView(scan: scan, visitID: visitID, suggestion: suggestion, pinPlan: pinPlan, currentContext: context,
                                  contextIssue: issue, saved: saved)
         } label: {
             VStack(alignment: .leading) {
@@ -637,19 +678,28 @@ struct AIReviewEvidence: Sendable {
 struct AIReviewRoomPlan {
     let drawing: PlanDrawing
     let room: PhotoRoomHint.Finding?
+    let roomHint: String?
 
     init?(scan: SavedScan, suggestion: AIReviewSuggestion) {
-        guard let plan = AIPhotoSelection.measuredPlan(original: scan.floorPlan, directory: scan.directory),
+        guard let plan = try? AIPhotoSelection.measuredPlan(for: scan),
               !plan.floorPolygons.isEmpty || plan.features.contains(where: { $0.kind == .wall && $0.drawableLength != nil })
         else { return nil }
         drawing = PlanDrawing(plan: plan, showFurniture: true, showLowConfidenceFurniture: false)
-        var match = suggestion.mappedRoom?.resolve(in: plan)
-        if suggestion.mappedRoom == nil, let hint = suggestion.roomHint,
-           let frame = PhotoSpatialEvidence.frame(frameID: suggestion.frameNumber, raw: scan.rawURL),
-           suggestion.sourceFile == nil || frame.record.imageFile == suggestion.sourceFile {
-            let local = PhotoRoomHint(directory: scan.directory, plan: plan).finding(frame: frame, region: suggestion.region)
-            if local?.label == hint { match = local }
+        guard let poses = try? SavedRegistrationPoses.load(raw: scan.rawURL) else {
+            room = nil
+            roomHint = nil
+            return
         }
+        var match: PhotoRoomHint.Finding?
+        if !poses.hasPublishedReport { match = suggestion.mappedRoom?.resolve(in: plan) }
+        if poses.hasPublishedReport || (suggestion.mappedRoom == nil && suggestion.roomHint != nil) {
+            if let frame = PhotoSpatialEvidence.frame(frameID: suggestion.frameNumber, raw: scan.rawURL, poses: poses),
+               suggestion.sourceFile == nil || frame.record.imageFile == suggestion.sourceFile {
+                let local = PhotoRoomHint(directory: scan.directory, plan: plan).finding(frame: frame, region: suggestion.region)
+                if poses.hasPublishedReport || local?.label == suggestion.roomHint { match = local }
+            }
+        }
+        roomHint = poses.hasPublishedReport ? ((suggestion.area?.room ?? "").isEmpty ? match?.label : nil) : suggestion.roomHint
         if let match, let outline = match.floorOutline, plan.floorPolygons.contains(where: { $0.outline == outline }) {
             room = match
         } else { room = nil }
@@ -660,6 +710,7 @@ private struct AIReviewEvidenceView: View {
     let scan: SavedScan
     let visitID: UUID?
     let suggestion: AIReviewSuggestion
+    let pinPlan: FloorPlan?
     let currentContext: AIReviewCurrentContext?
     let contextIssue: String?
     let saved: () -> Void
@@ -673,11 +724,12 @@ private struct AIReviewEvidenceView: View {
     @State private var observation: String
     private var noteText: String { suggestion.confirmedText(observation, usingCurrentContext: currentContext != nil) }
 
-    init(scan: SavedScan, visitID: UUID?, suggestion: AIReviewSuggestion, currentContext: AIReviewCurrentContext?,
+    init(scan: SavedScan, visitID: UUID?, suggestion: AIReviewSuggestion, pinPlan: FloorPlan?, currentContext: AIReviewCurrentContext?,
          contextIssue: String?, saved: @escaping () -> Void) {
         self.scan = scan; self.visitID = visitID; self.suggestion = suggestion; self.saved = saved
+        self.pinPlan = pinPlan
         self.currentContext = currentContext; self.contextIssue = contextIssue
-        _pin = State(initialValue: suggestion.preferredPin(from: suggestion.pinChoices(in: scan.floorPlan)))
+        _pin = State(initialValue: suggestion.preferredPin(from: suggestion.pinChoices(in: pinPlan)))
         _observation = State(initialValue: suggestion.category + ". " + suggestion.observation)
     }
 
@@ -738,7 +790,7 @@ private struct AIReviewEvidenceView: View {
             Section {
                 TextField("Observed condition", text: $observation, axis: .vertical).lineLimit(2...6)
                 Picker("Pin to", selection: $pin) {
-                    ForEach(suggestion.pinChoices(in: scan.floorPlan)) { Text($0.title).tag($0) }
+                    ForEach(suggestion.pinChoices(in: pinPlan)) { Text($0.title).tag($0) }
                 }
                 Button { decide(confirmed: true) } label: {
                     Text("Confirm note").frame(maxWidth: .infinity, minHeight: 34)
@@ -768,7 +820,7 @@ private struct AIReviewEvidenceView: View {
 
     @ViewBuilder private var locationText: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if let room = roomPlan?.room?.label ?? suggestion.roomHint {
+            if let room = roomPlan.map({ $0.room?.label ?? $0.roomHint }) ?? suggestion.roomHint {
                 Text("RoomPlan suggests \(room)").font(.headline)
             }
             if let area = suggestion.area, !area.displayName.isEmpty {

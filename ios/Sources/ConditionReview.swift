@@ -118,12 +118,36 @@ enum ConditionPhotoReview {
     private static let maxFrames = 96
     private static let maxCandidates = 16
 
+    /// Recheck a saved floor/wall suggestion after the camera that measured it has been registered.
+    static func surfacePin(frame: RoomPhotoCompiler.Frame, region: CGRect, plan: FloorPlan) -> InspectionPin? {
+        guard region.width > 0, region.height > 0,
+              CGRect(x: 0, y: 0, width: 1, height: 1).contains(region) else { return nil }
+        let w = frame.record.depthWidth, h = frame.record.depthHeight
+        let left = Int(ceil(region.minX * CGFloat(w) - 0.5)), right = Int(floor(region.maxX * CGFloat(w) - 0.5))
+        let top = Int(ceil(region.minY * CGFloat(h) - 0.5)), bottom = Int(floor(region.maxY * CGFloat(h) - 0.5))
+        guard left >= 0, right < w, top >= 0, bottom < h, right - left >= 2, bottom - top >= 2 else { return nil }
+        let x = (left + right) / 2, y = (top + bottom) / 2
+        let pixels = [(x, y), (left, y), (right, y), (x, top), (x, bottom),
+                      (left, top), (left, bottom), (right, top), (right, bottom)]
+        let points = pixels.compactMap { column, row -> SIMD3<Float>? in
+            let d = frame.measuredDepth(at: row * w + column)
+            guard (0.35...3.8).contains(d) else { return nil }
+            return frame.camera.unproject(u: (Float(column) + 0.5) / Float(w), v: (Float(row) + 0.5) / Float(h), depth: d)
+        }
+        guard points.count == pixels.count else { return nil }
+        return ConditionPlan(plan).surface(points)?.pin
+    }
+
     static func analyze(raw: URL, plan: FloorPlan?) throws -> ConditionReviewResult {
         guard let plan else { return ConditionReviewResult() }
+        return try analyze(raw: raw, plan: plan, poses: SavedRegistrationPoses.load(raw: raw))
+    }
+
+    static func analyze(raw: URL, plan: FloorPlan, poses: SavedRegistrationPoses) throws -> ConditionReviewResult {
         let geometry = ConditionPlan(plan)
         let files = try FileManager.default.contentsOfDirectory(at: raw, includingPropertiesForKeys: nil,
                                                                 options: [.skipsHiddenFiles]).filter {
-            $0.pathExtension == "json" && Int($0.deletingPathExtension().lastPathComponent).map { $0 >= 0 } == true
+            $0.pathExtension == "json" && Int($0.deletingPathExtension().lastPathComponent).map { $0 >= 0 && poses.mayAdmit(id: $0) } == true
         }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         var result = ConditionReviewResult()
         var regionCandidates: [ConditionCandidate] = []
@@ -133,7 +157,7 @@ enum ConditionPhotoReview {
             try Task.checkCancellation()
             let file = files[index * (files.count - 1) / max(1, count - 1)]
             try autoreleasepool {
-                guard let photo = ConditionFrame(file) else { return }
+                guard let photo = ConditionFrame(file, poses: poses) else { return }
                 result.readable += 1
                 let regions = try photo.regions(on: geometry, eligible: &result.eligible)
                 regionCandidates.append(contentsOf: regions.sorted { $0.score > $1.score }.prefix(2))
@@ -160,15 +184,16 @@ private struct ConditionFrame {
     let mask: Data?
     let transform: simd_float4x4
 
-    init?(_ url: URL) {
+    init?(_ url: URL, poses: SavedRegistrationPoses) {
         func regular(_ url: URL, maxBytes: Int) -> Bool {
             guard let meta = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
                   let size = meta.fileSize, size > 0 && size <= maxBytes else { return false }
             return meta.isRegularFile == true && meta.isSymbolicLink != true
         }
         guard regular(url, maxBytes: 32_768), let json = try? Data(contentsOf: url),
-              let k = try? JSONDecoder().decode(RGBDKeyframe.self, from: json),
-              k.id == Int(url.deletingPathExtension().lastPathComponent),
+              let original = try? JSONDecoder().decode(RGBDKeyframe.self, from: json),
+              original.id == Int(url.deletingPathExtension().lastPathComponent),
+              let k = poses.admittedRecord(original),
               (32...8192).contains(k.imageWidth), (32...8192).contains(k.imageHeight),
               (16...1024).contains(k.depthWidth), (16...1024).contains(k.depthHeight),
               k.fx.isFinite, k.fy.isFinite, k.fx > 0, k.fy > 0,
@@ -323,6 +348,8 @@ private struct ConditionFrame {
 struct ConditionReviewView: View {
     let scan: SavedScan
     let visitID: UUID?
+    @State private var revision = 0
+    @State private var registration: RegistrationLocation.Snapshot?
     @State private var result: ConditionReviewResult?
     @State private var reviewed: Set<String> = []
     @State private var error: String?
@@ -333,7 +360,7 @@ struct ConditionReviewView: View {
 
     var body: some View {
         List {
-            if let result {
+            if let result, let registration {
                 Section {
                     if result.readable == 0 || result.eligible == 0 {
                         Text("No comparable floor or wall patches were available. You can add photos and notes manually.")
@@ -347,7 +374,7 @@ struct ConditionReviewView: View {
                     Section("Suggested areas") {
                         ForEach(candidates) { candidate in
                             NavigationLink {
-                                ConditionEvidenceView(scan: scan, visitID: visitID, candidate: candidate) { key in reviewed.insert(key) }
+                                ConditionEvidenceView(scan: scan, visitID: visitID, candidate: candidate, registration: registration) { key in reviewed.insert(key) }
                             } label: {
                                 VStack(alignment: .leading) {
                                     Text("\(candidate.surface) · \(candidate.pattern)")
@@ -364,14 +391,25 @@ struct ConditionReviewView: View {
             }
         }
         .navigationTitle("Condition review").navigationBarTitleDisplayMode(.inline)
-        .task(id: scan.id) {
+        .onReceive(NotificationCenter.default.publisher(for: RegistrationLocation.didPublish).receive(on: RunLoop.main)) { notification in
+            if notification.object as? URL == scan.directory.standardizedFileURL { revision += 1 }
+        }
+        .task(id: "\(scan.id)-\(revision)") {
+            result = nil
+            registration = nil
+            error = nil
             do {
                 reviewed = try InspectionStore().load(scan.id).reviewedPhotoRegions ?? []
-                let raw = scan.rawURL, plan = scan.floorPlan
-                let job = Task.detached(priority: .utility) { try ConditionPhotoReview.analyze(raw: raw, plan: plan) }
+                let source = scan
+                let job = Task.detached(priority: .utility) {
+                    let registration = try RegistrationLocation.Snapshot(in: source.directory)
+                    let review = try ConditionPhotoReview.analyze(raw: source.rawURL, plan: SavedAlignmentPlan.effectivePlan(for: source))
+                    return (review, registration)
+                }
                 let value = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
                 try Task.checkCancellation()
-                result = value
+                try value.1.requireCurrent()
+                (result, registration) = value
             } catch is CancellationError {} catch {
                 self.error = "Couldn't review this recording. \(error.localizedDescription)"
             }
@@ -383,6 +421,7 @@ private struct ConditionEvidenceView: View {
     let scan: SavedScan
     let visitID: UUID?
     let candidate: ConditionCandidate
+    let registration: RegistrationLocation.Snapshot
     let saved: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var detail: UIImage?
@@ -456,6 +495,7 @@ private struct ConditionEvidenceView: View {
                                       text: "Inspector confirmed: \(condition). \(candidate.frame.title), \(candidate.surface).",
                                       photo: photo, baseline: nil)
             }
+            try registration.requireCurrent()
             try InspectionStore().reviewPhotoRegion(candidate.id, visitID: visitID, scan: InspectionScan(scan), note: note)
             saved(InspectionStore.reviewKey(candidate.id, visitID: visitID))
             dismiss()
