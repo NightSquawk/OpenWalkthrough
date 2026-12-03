@@ -115,35 +115,45 @@ final class LiveCoverageRenderer {
 struct RoomShellView: View {
     private let shell: RoomShell
     @StateObject private var navigation = ModelNavigation()
-
     private let expanded: Bool
+    private let heights: PlanHeightContext?
+    @State private var selection: PlanHeightSelection?
 
-    init(plan: FloorPlan, expanded: Bool = false) {
+    init(plan: FloorPlan, expanded: Bool = false, heights: PlanHeightContext? = nil) {
         shell = RoomShell(plan: plan)
         self.expanded = expanded
+        self.heights = heights
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Simplified room").font(.headline)
+            if heights == nil { Text("Simplified room").font(.headline) }
             if shell.points.isEmpty {
                 Text("Room geometry will appear here as it is detected.")
                     .font(.subheadline)
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
-                RoomShellScene(shell: shell, navigation: navigation)
+                RoomShellScene(shell: shell, navigation: navigation, selection: selection) { target in
+                    if heights != nil { selection = target }
+                }
                     .overlay(alignment: .topTrailing) { ModelNavigationControls(navigation: navigation) }
                     .frame(minHeight: expanded ? 200 : 180, maxHeight: expanded ? .infinity : 250)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .accessibilityLabel("Interactive 3D room model")
-                Text("Tap a surface to focus. Drag to orbit or use two fingers to pan.")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.75))
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), alignment: .leading)], alignment: .leading) {
-                    ForEach(shell.legend) { key in
-                        Label(key.rawValue, systemImage: "circle.fill")
-                            .font(.caption)
-                            .labelStyle(ShellLegendStyle(color: Color(uiColor: key.color)))
+                if let heights {
+                    PlanHeightInspector(context: heights, selection: $selection)
+                } else {
+                    Text("Tap a surface to focus. Drag to orbit or use two fingers to pan.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                if heights == nil || expanded {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), alignment: .leading)], alignment: .leading) {
+                        ForEach(shell.legend) { key in
+                            Label(key.rawValue, systemImage: "circle.fill")
+                                .font(.caption)
+                                .labelStyle(ShellLegendStyle(color: Color(uiColor: key.color)))
+                        }
                     }
                 }
                 if shell.features.contains(where: { $0.height == nil }) {
@@ -202,16 +212,24 @@ private struct RoomShell: Equatable {
         let height: ClosedRange<Float>?
         let identifier: UUID?
         let parentIdentifier: UUID?
+        let reference: String?
+    }
+
+    struct DetectedFloor: Equatable {
+        let index: Int
+        let outline: [SIMD2<Float>]
+        let elevation: Float
     }
 
     let features: [Feature]
+    let floors: [DetectedFloor]
     let footprint: [SIMD2<Float>]
     let floor: Float?
     let ceiling: Float?
     let floorKey: ShellKey
 
     init(plan: FloorPlan) {
-        features = plan.features.compactMap { feature in
+        features = zip(plan.features, plan.referenceIDs).compactMap { feature, reference in
             let key: ShellKey
             switch feature.kind {
             case .wall: key = .wall
@@ -230,7 +248,14 @@ private struct RoomShell: Equatable {
                 height = nil
             }
             return Feature(key: key, outline: outline, height: height,
-                           identifier: feature.identifier, parentIdentifier: feature.parentIdentifier)
+                           identifier: feature.identifier, parentIdentifier: feature.parentIdentifier, reference: reference)
+        }
+        floors = plan.floorPolygons.enumerated().compactMap { index, polygon in
+            guard let elevation = Self.finiteHeight(polygon.elevation),
+                  let outline = RoomGeometry.floorOutline(polygon.outline) else { return nil }
+            let points = Self.finitePoints(outline)
+            guard points.count >= 3 else { return nil }
+            return DetectedFloor(index: index, outline: points, elevation: elevation)
         }
         let geometry = plan.roomGeometry
         footprint = Self.finitePoints(geometry.footprint)
@@ -274,32 +299,41 @@ private struct RoomShell: Equatable {
         for height in [floor, ceiling].compactMap({ $0 }) {
             points += footprint.map { SIMD3($0.x, height, $0.y) }
         }
+        for floor in floors {
+            points += floor.outline.map { SIMD3($0.x, floor.elevation, $0.y) }
+        }
         return points
     }
 }
 
 private struct RoomShellScene: UIViewRepresentable {
     let shell: RoomShell
-
     let navigation: ModelNavigation
+    let selection: PlanHeightSelection?
+    let onSelect: (PlanHeightSelection?) -> Void
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> ModelSceneView {
-        let view = ModelSceneView(navigation: navigation)
+    func makeUIView(context: Context) -> PlanSceneView {
+        let view = PlanSceneView(navigation: navigation)
         view.backgroundColor = UIColor(red: 0.07, green: 0.09, blue: 0.13, alpha: 1)
         view.autoenablesDefaultLighting = true
         view.antialiasingMode = .multisampling4X
         return view
     }
 
-    func updateUIView(_ view: ModelSceneView, context: Context) {
+    func updateUIView(_ view: PlanSceneView, context: Context) {
+        view.onSelect = onSelect
         context.coordinator.update(shell: shell, in: view)
+        context.coordinator.select(selection, in: shell)
     }
 
     @MainActor
     final class Coordinator {
         private var previousShell: RoomShell?
         private var content: SCNNode?
+        private var selected: PlanHeightSelection?
+        private var markedMaterials: [SCNMaterial] = []
+        private var floorMarker: SCNNode?
 
         func update(shell: RoomShell, in view: ModelSceneView) {
             guard previousShell != shell, let root = view.scene?.rootNode else { return }
@@ -308,6 +342,9 @@ private struct RoomShellScene: UIViewRepresentable {
             content?.removeFromParentNode()
             root.addChildNode(replacement)
             content = replacement
+            selected = nil
+            markedMaterials.removeAll()
+            floorMarker = nil
 
             let points = shell.points
             guard let first = points.first else { return }
@@ -321,6 +358,57 @@ private struct RoomShellScene: UIViewRepresentable {
             let radius = max(simd_distance(lower, upper) / 2, 0.35)
             view.setRoom(center: target, radius: radius)
         }
+
+        func select(_ target: PlanHeightSelection?, in shell: RoomShell) {
+            guard selected != target, let content else { return }
+            selected = target
+            for material in markedMaterials { material.emission.contents = UIColor.black }
+            markedMaterials.removeAll()
+            floorMarker?.removeFromParentNode()
+            floorMarker = nil
+            switch target {
+            case .wall(let id):
+                // One captured curved wall can consist of several named segment nodes.
+                for wall in content.childNodes where wall.name == "wall/\(id)" {
+                    wall.enumerateChildNodes { node, _ in
+                        for material in node.geometry?.materials ?? [] {
+                            material.emission.contents = UIColor.systemYellow
+                            self.markedMaterials.append(material)
+                        }
+                    }
+                }
+            case let .floor(index, point):
+                guard let floor = shell.floors.first(where: { $0.index == index }) else { return }
+                let ring = SCNTorus(ringRadius: 0.06, pipeRadius: 0.009)
+                ring.firstMaterial?.diffuse.contents = UIColor.systemYellow
+                ring.firstMaterial?.lightingModel = .constant
+                let node = SCNNode(geometry: ring)
+                node.name = "floor/\(index)"
+                node.simdPosition = SIMD3(Float(point.x), floor.elevation + 0.012, Float(point.y))
+                content.addChildNode(node)
+                floorMarker = node
+            default: break
+            }
+        }
+    }
+}
+
+private final class PlanSceneView: ModelSceneView {
+    var onSelect: ((PlanHeightSelection?) -> Void)?
+
+    override func inspectSurface(_ hit: SCNHitTestResult) {
+        var node: SCNNode? = hit.node
+        while let current = node {
+            if let name = current.name {
+                let point = CGPoint(x: CGFloat(hit.worldCoordinates.x), y: CGFloat(hit.worldCoordinates.z))
+                if let target = PlanHeightSelection(nodeName: name, point: point) {
+                    onSelect?(target)
+                    return
+                }
+            }
+            node = current.parent
+        }
+        onSelect?(nil)
     }
 }
 
@@ -334,9 +422,10 @@ private struct RoomShellGeometry {
         let drawsStart: Bool
         let drawsEnd: Bool
         let featureID: UUID?
+        let reference: String?
 
         init?(start: SIMD2<Float>, end: SIMD2<Float>, height: ClosedRange<Float>,
-              drawsStart: Bool, drawsEnd: Bool, featureID: UUID?) {
+              drawsStart: Bool, drawsEnd: Bool, featureID: UUID?, reference: String?) {
             let delta = end - start
             let length = simd_length(delta)
             guard length > 0.005 else { return nil }
@@ -347,6 +436,7 @@ private struct RoomShellGeometry {
             self.drawsStart = drawsStart
             self.drawsEnd = drawsEnd
             self.featureID = featureID
+            self.reference = reference
         }
 
         static func segments(of feature: RoomShell.Feature) -> [Self] {
@@ -354,7 +444,7 @@ private struct RoomShellGeometry {
             let points = feature.outline
             return (0..<(points.count - 1)).compactMap { index in
                 Self(start: points[index], end: points[index + 1], height: height,
-                     drawsStart: index == 0, drawsEnd: index == points.count - 2, featureID: feature.identifier)
+                     drawsStart: index == 0, drawsEnd: index == points.count - 2, featureID: feature.identifier, reference: feature.reference)
             }
         }
 
@@ -373,12 +463,21 @@ private struct RoomShellGeometry {
 
     func makeNode() -> SCNNode {
         let root = SCNNode()
-        if let floor = shell.floor {
-            root.addChildNode(slab(shell.footprint, bottom: floor - 0.025, top: floor, key: shell.floorKey))
+        for floor in shell.floors {
+            let node = slab(floor.outline, bottom: floor.elevation - 0.025, top: floor.elevation, key: .floor)
+            node.name = "floor/\(floor.index)"
+            root.addChildNode(node)
+        }
+        if shell.floors.isEmpty, let floor = shell.floor {
+            let node = slab(shell.footprint, bottom: floor - 0.025, top: floor, key: shell.floorKey)
+            node.name = "inferred-floor"
+            root.addChildNode(node)
         }
         if let ceiling = shell.ceiling {
             let points = shell.footprint.map { SCNVector3($0.x, ceiling, $0.y) }
-            root.addChildNode(trace(points, key: .ceiling, closed: true, dashed: true))
+            let node = trace(points, key: .ceiling, closed: true, dashed: true)
+            node.name = "inferred-ceiling"
+            root.addChildNode(node)
         }
 
         let walls = shell.features.filter { $0.key == .wall }.flatMap(Edge.segments)
@@ -401,12 +500,17 @@ private struct RoomShellGeometry {
             }
         }
         for (index, wall) in walls.enumerated() {
-            addWall(wall, cutouts: cutouts[index], to: root)
+            let node = SCNNode()
+            node.name = wall.reference.map { "wall/\($0)" }
+            addWall(wall, cutouts: cutouts[index], to: node)
+            root.addChildNode(node)
         }
         for feature in shell.features {
             guard let height = feature.height else {
                 let points = feature.outline.map { SCNVector3($0.x, shell.outlineY, $0.y) }
-                root.addChildNode(trace(points, key: feature.key, closed: feature.key == .object))
+                let node = trace(points, key: feature.key, closed: feature.key == .object)
+                if feature.key == .wall { node.name = feature.reference.map { "wall/\($0)" } }
+                root.addChildNode(node)
                 continue
             }
             if feature.key == .object {

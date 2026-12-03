@@ -389,7 +389,7 @@ private struct CameraPreview: UIViewRepresentable {
 }
 
 struct ScanDetail: View {
-    enum Mode: String, CaseIterable { case plan = "Plan", room = "Room", photo = "Photo 3D" }
+    enum Mode: String, CaseIterable { case plan = "2D Plan", room = "3D Plan", photo = "Photo 3D" }
     let scan: SavedScan
     @ObservedObject var processing: PhotoProcessing
     @State private var mode: Mode
@@ -470,7 +470,7 @@ struct ScanDetail: View {
                     }.font(.footnote)
                 }
                 if let issue = floorMaps.issue { Text(issue).font(.footnote) }
-                if displayedPlan != nil || hasPhotoModel || (mode == .plan && SavedFloorMaps.hasStoredPlan(for: scan)) {
+                if displayedPlan != nil || hasPhotoModel || (mode != .photo && SavedFloorMaps.hasStoredPlan(for: scan)) {
                     savedViewer
                 } else if scan.triangles > 0 {
                     NavigationLink("View original LiDAR mesh") { SavedMeshView(url: scan.meshURL).navigationTitle(SavedMeshView.title) }
@@ -591,13 +591,13 @@ struct ScanDetail: View {
 
     @ViewBuilder private var savedViewer: some View {
         Picker("Saved view", selection: $mode) {
-            if displayedPlan != nil || mode == .plan {
+            if displayedPlan != nil || mode != .photo {
                 Text(Mode.plan.rawValue).tag(Mode.plan)
                 Text(Mode.room.rawValue).tag(Mode.room)
             }
             if hasPhotoModel { Text(Mode.photo.rawValue).tag(Mode.photo) }
         }.pickerStyle(.segmented)
-        if mode == .plan, let page = levelPage, let drawing {
+        if mode != .photo, let page = levelPage, let drawing {
             Picker("Floor level", selection: $selectedLevel) {
                 ForEach(drawing.pages) { Text($0.title).tag($0.index) }
             }.pickerStyle(.menu)
@@ -619,15 +619,27 @@ struct ScanDetail: View {
             case .room, .photo:
                 if !expandedModel { modelView(expanded: false) }
             }
-        }.frame(maxWidth: .infinity).frame(height: 385).clipShape(.rect(cornerRadius: 12))
-        if mode != .plan {
+        }.frame(maxWidth: .infinity).frame(height: mode == .room ? nil : 385).clipShape(.rect(cornerRadius: 12))
+        if mode == .photo || (mode == .room && visiblePlan != nil) {
             Button("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") { expandedModel = true }
         }
     }
 
     @ViewBuilder private func modelView(expanded: Bool) -> some View {
         if mode == .photo { PhotoRoomView(url: scan.photoModelURL, raw: scan.rawURL).id(scan.photoModelURL) }
-        else if let plan = displayedPlan { RoomShellView(plan: plan, expanded: expanded) }
+        else if let plan = visiblePlan {
+            let capturedWithSeparateAlignment = planVersion == .captured && floorMaps.alignment != nil
+            let raw = scan.hasRecording && !capturedWithSeparateAlignment && !floorMaps.alignmentUnavailable ? scan.rawURL : nil
+            let context = PlanHeightContext(visiblePlan: plan, measuredPlan: measuredDrawing?.plan, raw: raw,
+                                            uncertainWalls: Set(drawing?.flags.keys.map { $0 } ?? []))
+            RoomShellView(plan: plan, expanded: expanded, heights: context)
+                .id("\(scan.id)-\(selectedLevel)-\(planVersion)-\(processing.revision)-\(drawing?.revision ?? "")")
+        } else if case .checking = floorMaps.walls {
+            ProgressView("Loading 3D plan…")
+        } else {
+            ContentUnavailableView("3D plan unavailable", systemImage: "cube",
+                                   description: Text(floorMaps.issue ?? "No measured floor or wall geometry is available in this plan version."))
+        }
     }
 
     @ViewBuilder private var processingStatus: some View {

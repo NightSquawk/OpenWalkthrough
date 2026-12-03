@@ -101,6 +101,8 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
     private var lastFrameTime = -1.0
     private var lastFreshFrameAt = 0.0
     private var depthRequests = 0
+    private var restoredMeshClassification = false
+    private let supportsClassifiedMesh = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
     private var nextDepthRequest = 0.0
     private var lastConfiguration = ""
     private var sawDepthFrame = false
@@ -291,7 +293,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         captureFrameFloor = session.currentFrame?.timestamp ?? -.infinity
         offeredTimestamp = captureFrameFloor
         let configuration = ARWorldTrackingConfiguration()
-        configuration.sceneReconstruction = .mesh
+        configuration.sceneReconstruction = supportsClassifiedMesh ? .meshWithClassification : .mesh
         configuration.planeDetection = [.horizontal, .vertical]
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { configuration.frameSemantics.insert(.sceneDepth) }
         let withPeople = configuration.frameSemantics.union(.personSegmentation)
@@ -323,6 +325,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
         lastFrameTime = captureFrameFloor
         lastFreshFrameAt = ProcessInfo.processInfo.systemUptime
         depthRequests = 0
+        restoredMeshClassification = false
         nextDepthRequest = lastFreshFrameAt + 0.8
         lastConfiguration = ""
         sawDepthFrame = false
@@ -730,7 +733,7 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
             diagnostics?.note("scan_camera_active", "\(camera) horizontalFOVDegrees=\(fov.map { String(format: "%.1f", $0) } ?? "unknown")")
             lastOpticsDescription = camera
         }
-        let flags = "sceneDepth=\(active.frameSemantics.contains(.sceneDepth)) peopleMask=\(active.frameSemantics.contains(.personSegmentation)) mesh=\(active.sceneReconstruction.contains(.mesh))"
+        let flags = "sceneDepth=\(active.frameSemantics.contains(.sceneDepth)) peopleMask=\(active.frameSemantics.contains(.personSegmentation)) mesh=\(active.sceneReconstruction.contains(.mesh)) classifiedMesh=\(active.sceneReconstruction.contains(.meshWithClassification))"
         if flags != lastConfiguration {
             diagnostics?.note("ar_configuration", flags)
             lastConfiguration = flags
@@ -739,27 +742,33 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
             if !sawDepthFrame { diagnostics?.note("first_scene_depth", "Depth samples available") }
             sawDepthFrame = true
             if depthIssue != nil { depthIssue = nil }
-            return
         }
-        guard now >= nextDepthRequest, !active.frameSemantics.contains(.sceneDepth) else { return }
+        guard now >= nextDepthRequest else { return }
+        let needsDepth = frame.sceneDepth == nil && !active.frameSemantics.contains(.sceneDepth)
         let requested = active.frameSemantics.union(.sceneDepth)
-        guard depthRequests < 2, ARWorldTrackingConfiguration.supportsFrameSemantics(requested),
-              let configuration = active.copy() as? ARWorldTrackingConfiguration else {
-            if depthIssue == nil {
-                depthIssue = "This capture configuration is not providing raw depth. Mesh and room capture can continue."
-                diagnostics?.note("scene_depth_unavailable", flags)
-            }
-            return
+        let addDepth = needsDepth && depthRequests < 2 && ARWorldTrackingConfiguration.supportsFrameSemantics(requested)
+        let classifyMesh = supportsClassifiedMesh && !restoredMeshClassification && active.sceneReconstruction == .mesh
+        if needsDepth && !addDepth && depthIssue == nil {
+            depthIssue = "This capture configuration is not providing raw depth. Mesh and room capture can continue."
+            diagnostics?.note("scene_depth_unavailable", flags)
         }
+        guard addDepth || classifyMesh, let configuration = active.copy() as? ARWorldTrackingConfiguration else { return }
         // RoomPlan can replace the startup configuration. Extend its active settings without
         // resetting tracking, removing anchors, or creating a second camera session.
-        depthRequests += 1
+        if addDepth {
+            depthRequests += 1
+            let withPeople = requested.union(.personSegmentation)
+            configuration.frameSemantics = ARWorldTrackingConfiguration.supportsFrameSemantics(withPeople) ? withPeople : requested
+            diagnostics?.note("scene_depth_requested", "attempt=\(depthRequests)")
+        }
+        if classifyMesh {
+            restoredMeshClassification = true
+            configuration.sceneReconstruction = .meshWithClassification
+            diagnostics?.note("classified_mesh_requested", "Restored face classification after RoomPlan configuration change")
+        }
         nextDepthRequest = now + 2.5
-        let withPeople = requested.union(.personSegmentation)
-        configuration.frameSemantics = ARWorldTrackingConfiguration.supportsFrameSemantics(withPeople) ? withPeople : requested
         suspendFlashlight(reason: "camera_reconfigured")
         session.run(configuration, options: [])
-        diagnostics?.note("scene_depth_requested", "attempt=\(depthRequests)")
     }
 
     private func checkAlternateLens(frame: ARFrame?, now: TimeInterval) {
@@ -1164,6 +1173,14 @@ final class ScanController: NSObject, ObservableObject, RoomCaptureSessionDelega
             diagnostics?.record(.emptyScan)
             try? files.removeItem(at: directory)
             throw NSError(domain: "RoomScan", code: 1, userInfo: [NSLocalizedDescriptionKey: issues.first ?? "No room geometry was captured."])
+        }
+        if triangles > 0, frames > 0 {
+            let scanID = runID
+            do {
+                try await Task.detached(priority: .utility) {
+                    try MeshExport.writeClassifiedCeilings(chunks, scanID: scanID, in: directory)
+                }.value
+            } catch { issues.append("Ceiling classification export: \(error.localizedDescription)") }
         }
         if let room {
             do { try JSONEncoder().encode(room).write(to: directory.appending(path: "CapturedRoom.json"), options: .atomic) }

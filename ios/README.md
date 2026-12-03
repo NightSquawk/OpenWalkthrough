@@ -4,6 +4,8 @@ Capture a room with a LiDAR-equipped iPhone running iOS 18 or later. Saved visit
 
 Open a saved visit’s **Floor plan** to see which walls would benefit from another pass. A rust-colored stripe identifies a wall where the upper LiDAR surface disagrees with the plan or where a short adjoining wall has little supporting geometry. A diamond pinpoints the shortest segments. **Walls to rescan** lists the wall IDs and how to capture them. The exported floor plan repeats the flags in its drawing and measurement table.
 
+Select **3D Plan** to tap a wall and read its recorded height in meters and feet/inches. Tap the floor to measure the surface directly overhead. The app checks independent LiDAR views of both endpoints and names the surface a ceiling when the captured mesh classification agrees. Older recordings can provide a floor-to-overhead reading where their depth coverage is sufficient. The dashed ceiling outline is a separate estimate from wall tops.
+
 ## Tracking across passes
 
 A sudden change in camera pose triggers a local check against the motion visible in the photos and LiDAR depth. If the check confirms a jump, the app pauses the visit and saves the preceding floor-plan checkpoint when available. Tap **Resume** from a familiar corner to start a separately mapped part. A shifting wall or an inconclusive check shows guidance while capture continues.
@@ -73,6 +75,8 @@ bash ios/Tests/run-registration-walls-regression.sh
 bash ios/Tests/run-registered-photo-regression.sh
 bash ios/Tests/run-registration-pipeline-regression.sh
 bash ios/Tests/run-photo-mesh-support-regression.sh
+bash ios/Tests/run-plan-ceiling-measurements-regression.sh
+bash ios/Tests/run-plan-height-selection-regression.sh
 ```
 
 To verify transfers against a built OpenWalkthrough server as well, pass its executable to `python3 ios/Tests/run-sharing-regression.py --server-binary /path/to/openwalkthrough`. The test starts a temporary loopback library with a generated test token.

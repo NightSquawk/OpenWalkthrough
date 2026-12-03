@@ -116,10 +116,10 @@ jobs:
           python3 scripts/package.py --version "$VERSION" --target darwin-arm64 --target darwin-amd64
           go build -o "$RUNNER_TEMP/openwalkthrough-share-test" ./server
           python3 ios/Tests/run-sharing-regression.py --server-binary "$RUNNER_TEMP/openwalkthrough-share-test"
-      - name: Verify repeated-pass capture, repair and saved outputs
+      - name: Verify repeated-pass capture, saved outputs and 3D plan measurements
         if: ${{ hashFiles('ios/Sources/LiveRegistrationGuard.swift') != '' }}
         run: |
-          for suite in live-registration registration-motion registration-repair registration-walls registered-photo registration-pipeline photo-mesh-support; do
+          for suite in live-registration registration-motion registration-repair registration-walls registered-photo registration-pipeline photo-mesh-support plan-ceiling-measurements plan-height-selection; do
             bash "ios/Tests/run-$suite-regression.sh"
           done
       - name: Build unsigned iOS application for individual signing

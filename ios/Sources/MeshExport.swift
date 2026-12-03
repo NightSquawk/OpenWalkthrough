@@ -4,6 +4,7 @@ import Foundation
 struct MeshChunk: Sendable {
     let vertices: [SIMD3<Float>]
     let indices: [UInt32]
+    let faceClasses: Data?
 
     init(_ anchor: ARMeshAnchor) {
         let geometry = anchor.geometry
@@ -36,10 +37,32 @@ struct MeshChunk: Sendable {
         default:
             self.indices = []
         }
+        if let classes = geometry.classification, classes.format == .uchar, classes.componentsPerVector == 1,
+           classes.count == faces.count, faces.indexCountPerPrimitive == 3, classes.count > 0, classes.offset >= 0,
+           classes.stride >= 1, classes.offset < classes.buffer.length,
+           classes.count - 1 <= (classes.buffer.length - classes.offset - 1) / classes.stride {
+            let start = classes.buffer.contents().advanced(by: classes.offset)
+            // Snapshot while the anchor owns the Metal buffer. Read the classes off the capture thread on export.
+            faceClasses = classes.stride == 1 ? Data(bytes: start, count: classes.count) :
+                Data((0..<classes.count).map { start.load(fromByteOffset: $0 * classes.stride, as: UInt8.self) })
+        } else {
+            faceClasses = nil
+        }
     }
 }
 
 enum MeshExport {
+    static func writeClassifiedCeilings(_ chunks: [MeshChunk], scanID: UUID, in directory: URL) throws {
+        let ceilingClass = UInt8(ARMeshClassification.ceiling.rawValue)
+        var writer = ClassifiedCeilingSurfaces.Writer(scanID: scanID)
+        for chunk in chunks {
+            if let classes = chunk.faceClasses {
+                writer.add(vertices: chunk.vertices, indices: chunk.indices, faceClasses: classes, ceilingClass: ceilingClass)
+            }
+        }
+        try writer.save(in: directory)
+    }
+
     static func write(_ chunks: [MeshChunk], to url: URL) throws -> Int {
         try Data("# Coordinates in meters. Right-handed, Y up.\n".utf8).write(to: url)
         let file = try FileHandle(forWritingTo: url)
