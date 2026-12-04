@@ -122,6 +122,11 @@ jobs:
           for suite in live-registration registration-motion registration-repair registration-walls registered-photo registration-pipeline photo-mesh-support plan-ceiling-measurements plan-height-selection; do
             bash "ios/Tests/run-$suite-regression.sh"
           done
+      - name: Verify stair tread and riser measurements
+        if: ${{ hashFiles('ios/Sources/StairStepMeasurements.swift') != '' }}
+        run: |
+          bash ios/Tests/run-stair-step-measurements-regression.sh
+          bash ios/Tests/run-stair-step-depth-regression.sh
       - name: Build unsigned iOS application for individual signing
         run: |
           output="$RUNNER_TEMP/OpenWalkthrough-iOS-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

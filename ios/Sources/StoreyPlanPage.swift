@@ -12,9 +12,12 @@ struct StoreyPlanPage: Identifiable {
     static func pages(plan: FloorPlan, map: StairEvidence.Map) -> [Self] {
         let stairIDs = Set(map.links.map(\.stair.id))
         var visibleStairs = [UUID: FloorPlan.Feature]()
-        for feature in plan.features where feature.kind == .object {
+        let references = plan.referenceIDs
+        var stairReferences = [UUID: String]()
+        for (feature, reference) in zip(plan.features, references) where feature.kind == .object {
             if let id = feature.identifier, stairIDs.contains(id), feature.drawableLength != nil {
                 visibleStairs[id] = feature
+                stairReferences[id] = reference
             }
         }
         let links = map.links.filter { visibleStairs[$0.stair.id] != nil }
@@ -27,7 +30,6 @@ struct StoreyPlanPage: Identifiable {
         let referenceElevation = observed.compactMap(\.elevation).min()
         var featuresByPage = [Int: [FloorPlan.Feature]](), idsByPage = [Int: [String?]]()
         var parentWallLevel = [UUID: Int]()
-        let references = plan.referenceIDs
         for wall in plan.features where wall.kind == .wall {
             if let id = wall.identifier, let level = floorForFeature(wall, observed: observed) {
                 parentWallLevel[id] = level
@@ -42,17 +44,21 @@ struct StoreyPlanPage: Identifiable {
         }
         var symbols = [Int: [PlanStairSymbol]]()
         for link in links {
-            guard let stair = visibleStairs[link.stair.id] else { continue }
+            let id = link.stair.id
+            guard let stair = visibleStairs[id] else { continue }
+            func symbol(_ label: String) -> PlanStairSymbol {
+                .init(id: id, outline: stair.outline, label: label, reference: stairReferences[id])
+            }
             if let index = link.lower {
                 let label = link.isConfirmed ? "Stairs up" : "Stairs · possibly up"
-                symbols[index, default: []].append(.init(outline: stair.outline, label: label))
+                symbols[index, default: []].append(symbol(label))
             }
             if let index = link.upper, link.upper != link.lower {
                 let label = link.isConfirmed ? "Stairs down" : "Stairs · possibly down"
-                symbols[index, default: []].append(.init(outline: stair.outline, label: label))
+                symbols[index, default: []].append(symbol(label))
             }
             if link.lower == nil && link.upper == nil {
-                symbols[unknown, default: []].append(.init(outline: stair.outline, label: "Stairs · level unknown"))
+                symbols[unknown, default: []].append(symbol("Stairs · level unknown"))
             }
         }
         let points = plan.features.flatMap(\.outline) + levels.flatMap { $0.floors.flatMap(\.outline) }

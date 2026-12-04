@@ -22,6 +22,10 @@ For two floors in one building, keep the scan running. Sweep the floor at the fo
 
 Open the visit’s **Floor plan** and use **Floor level** to switch levels. The plan distinguishes a floor measured by RoomPlan, a floor elevation estimated from a continuous walk up or down the stairs, and a possible level with an unmeasured landing. Elevations are relative to the lowest established level in the scan. The drawn bars identify a stair footprint and are schematic. A suggested level carries no floor dimensions until measured. **Files** previews and exports the levels together in one PDF. The saved Room 3D and Photo 3D viewers have separate rendering paths.
 
+To measure individual steps on a straight flight, include the tread tops, front edges and vertical faces in several overlapping views from different positions. A view looking up the flight helps capture the riser below each tread. Include both landings and keep recording as you move between floors.
+
+In a saved **Floor plan**, select the level and tap the stair footprint in the 2D plan, or choose **Measure stair treads and risers** below the 2D or 3D plan. Each row identifies an upper tread by its elevation above the base of the detected staircase. **Riser height** is the rise to that tread. **Tread depth** is the horizontal distance from its front edge to the next higher tread’s front edge. When the edges are obscured, tread depth can remain unmeasured even if the vertical faces are clear enough to report **Riser face spacing**. The inspector can read earlier scans, including build 22 recordings, when they contain a detected stair footprint and enough local LiDAR observations.
+
 ## Repeated passes and tracking
 
 If the live view reports lost tracking, point the phone at a recognizable doorway or corner from the same scan and wait for tracking to recover. Two passes can place a wall differently even while camera tracking reports normal. For recordings made with build 20, open **Files → Recording and diagnostics → Scan tracking** to see tracking interruptions, gaps between samples, and the strongest recorded change to a wall estimate. The summary stays on the device. The bounded budget for diagnostic depth samples is separate from the original RGB-D recording.
@@ -77,6 +81,8 @@ bash ios/Tests/run-registration-pipeline-regression.sh
 bash ios/Tests/run-photo-mesh-support-regression.sh
 bash ios/Tests/run-plan-ceiling-measurements-regression.sh
 bash ios/Tests/run-plan-height-selection-regression.sh
+bash ios/Tests/run-stair-step-measurements-regression.sh
+bash ios/Tests/run-stair-step-depth-regression.sh
 ```
 
 To verify transfers against a built OpenWalkthrough server as well, pass its executable to `python3 ios/Tests/run-sharing-regression.py --server-binary /path/to/openwalkthrough`. The test starts a temporary loopback library with a generated test token.

@@ -92,6 +92,8 @@ import PDFKit
         }
         try publish(excluded: 0, corrected: 0)
         let stable = try await SavedFloorMaps.load(for: scan)
+        let selectionRegistration = try unwrap(stable.registrationSnapshot)
+        try selectionRegistration.requireCurrent()
         let known = try unwrap(stable.drawing(for: scan, edits: nil))
         precondition(known.pages[0].plan.floorPolygons.map(\.outline) == [outline])
         precondition(known.evidence?.levels.map(\.status) == [.measured, .traversed])
@@ -100,7 +102,9 @@ import PDFKit
                                           changes: [wall.identifier!.uuidString: PlanFeatureEdit(isHidden: true)])
         for (excluded, corrected) in [(8, 0), (0, 8)] {
             try publish(excluded: excluded, corrected: corrected)
+            precondition((try? selectionRegistration.requireCurrent()) == nil, "An open stair selection must reject a replaced registration")
             let maps = try await SavedFloorMaps.load(for: scan)
+            try unwrap(maps.registrationSnapshot).requireCurrent()
             let aligned = try unwrap(maps.drawing(for: scan, edits: nil))
             precondition(aligned.pages[0].plan.floorPolygons.map(\.outline) == [outline])
             precondition(aligned.evidence?.levels.map(\.status) == [.measured, .suggested] && aligned.evidence?.links.first?.isConfirmed == false)

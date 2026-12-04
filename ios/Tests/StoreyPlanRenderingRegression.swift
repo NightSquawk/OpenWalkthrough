@@ -82,6 +82,23 @@ struct StoreyPlanRenderingRegression {
         let allLevels = StoreyPlanPage.pages(plan: .init(features: [stair, secondStair]), map: stacked)
         precondition(allLevels.map { $0.stairs.count } == [1, 2, 1])
         precondition(Set(allLevels[1].stairs.map(\.label)) == ["Stairs up", "Stairs down"])
+        precondition(allLevels[0].stairs.map(\.id) == [flight.id] && allLevels[2].stairs.map(\.id) == [secondFlight.id])
+        precondition(Set(allLevels[1].stairs.map(\.id)) == [flight.id, secondFlight.id])
+        precondition(pages[0].stairs.first?.reference == "F1" && pages[1].stairs.first?.reference == "F1")
+        func tappedFlights(_ page: StoreyPlanPage) -> Set<UUID> {
+            let renderer = PlanDrawing(plan: page.plan, showFurniture: false, showLowConfidenceFurniture: false,
+                                       stairs: page.stairs, mapFrame: page.frame)
+            let size = CGSize(width: 390, height: 360)
+            var ids = Set<UUID>()
+            for y in stride(from: 10, to: 350, by: 10) {
+                for x in stride(from: 10, to: 380, by: 10) {
+                    if let id = renderer.stair(at: CGPoint(x: x, y: y), size: size) { ids.insert(id) }
+                }
+            }
+            return ids
+        }
+        precondition(tappedFlights(allLevels[0]) == [flight.id] && tappedFlights(allLevels[2]) == [secondFlight.id])
+        precondition(tappedFlights(allLevels[1]).isEmpty, "Stacked footprints require an explicit flight selection")
         let detached = StairEvidence.Link(stair: flight, lower: nil, upper: nil, isConfirmed: false)
         let floating = StoreyPlanPage.pages(plan: .init(features: [wall, stair]),
                                              map: .init(levels: [map.levels[0]], links: [detached]))

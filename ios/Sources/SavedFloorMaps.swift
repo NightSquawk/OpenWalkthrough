@@ -10,6 +10,7 @@ struct SavedFloorMaps: Sendable {
     var walls: SavedWallReview = .checking
     var snapshot: StairScanSnapshot?
     var alignment: SavedAlignmentPlan?
+    private(set) var registrationSnapshot: RegistrationLocation.Snapshot?
     private var alignedStairEvidence: StairEvidence.Map?
     var alignmentUnavailable = false
     var issue: String?
@@ -37,12 +38,14 @@ struct SavedFloorMaps: Sendable {
             result.issue = "Couldn’t load stair capture history. Only geometry in the saved plan is available."
         }
         do {
-            (result.alignment, result.alignedStairEvidence) = try await Task.detached(priority: .utility) {
+            (result.alignment, result.alignedStairEvidence, result.registrationSnapshot) = try await Task.detached(priority: .utility) {
+                let snapshot = try RegistrationLocation.Snapshot(in: directory)
                 let alignment = try SavedAlignmentPlan.read(for: scan)
                 let evidence = alignment?.plan.map { plan in
                     StairScanSnapshot.evidence(for: plan, path: alignment?.retainsStairCameraPath == true ? path : StairCameraPath())
                 }
-                return (alignment, evidence)
+                try snapshot.requireCurrent()
+                return (alignment, evidence, snapshot)
             }.value
         } catch {
             result.alignmentUnavailable = true

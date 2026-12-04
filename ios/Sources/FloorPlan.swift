@@ -281,9 +281,13 @@ struct FloorPlan: Codable, Sendable {
     }
 }
 
-struct PlanStairSymbol {
+struct PlanStairSymbol: Identifiable {
+    let id: UUID
     let outline: [CGPoint]
     let label: String
+    let reference: String?
+
+    var choiceTitle: String { reference.map { "\(label) · \($0)" } ?? label }
 
     /// RoomPlan supplies the staircase box. Conventional crossbars mark its footprint.
     static func crossbars(in points: [CGPoint]) -> [(CGPoint, CGPoint)] {
@@ -322,6 +326,7 @@ struct FloorDrawing: View {
     var mapFrame: PlanMapFrame?
 
     var onSelectMeasurement: ((String) -> Void)?
+    var onSelectStair: ((UUID) -> Void)?
 
     var body: some View {
         let drawing = PlanDrawing(plan: plan, showFurniture: showFurniture,
@@ -335,10 +340,11 @@ struct FloorDrawing: View {
         .accessibilityLabel("Floor plan with \(plan.features.filter { $0.kind != .object }.count) structural features")
         .accessibilityValue((stairs.map(\.label) + (rescan.isEmpty ? [] : ["Walls to rescan: \(rescan.joined(separator: ", "))"]))
             .joined(separator: ". "))
-        if let onSelectMeasurement {
+        if onSelectMeasurement != nil || onSelectStair != nil {
             GeometryReader { proxy in
                 canvas.contentShape(Rectangle()).onTapGesture { point in
-                    if let id = drawing.measurement(at: point, size: proxy.size) { onSelectMeasurement(id) }
+                    if let onSelectStair, let id = drawing.stair(at: point, size: proxy.size) { onSelectStair(id) }
+                    else if let id = drawing.measurement(at: point, size: proxy.size) { onSelectMeasurement?(id) }
                 }
             }
         } else { canvas }
@@ -554,6 +560,13 @@ struct PlanDrawing {
             if distance < (best?.distance ?? .infinity) { best = (mark.id, distance) }
         }
         return best?.id
+    }
+
+    func stair(at point: CGPoint, size: CGSize) -> UUID? {
+        guard let layout = layout(for: size), layout.area.contains(point) else { return nil }
+        let world = point.applying(layout.transform.inverted())
+        let hits = stairs.filter { Self.path($0.outline, closed: true).contains(world) }
+        return hits.count == 1 ? hits[0].id : nil
     }
 
     func draw(in context: GraphicsContext, size: CGSize, dimensionOverflowNote: String, compact: Bool = false,

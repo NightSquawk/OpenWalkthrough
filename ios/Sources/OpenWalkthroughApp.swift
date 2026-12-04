@@ -311,9 +311,9 @@ private struct ScanLibrary: View {
         guard let map = scanner.liveStairSnapshot?.evidence else { return nil }
         let observed = map.levels.filter { $0.status != .suggested }.count
         if !map.links.isEmpty {
-            if map.levels.contains(where: { $0.status == .suggested }) { return "Stairs detected · scan the adjoining landing and floor." }
-            if observed > 1 { return "Stairs detected · \(observed) levels mapped" }
-            return "Stairs detected · scan the landing to establish its level."
+            if map.levels.contains(where: { $0.status == .suggested }) { return "Stairs detected. Capture the step tops, front edges and adjoining landing." }
+            if observed > 1 { return "\(observed) levels mapped. Capture the step fronts and tops from two positions for measurements." }
+            return "Stairs detected. Capture the step fronts and the landing to establish its level."
         }
         return observed > 1 ? "\(observed) floor elevations detected" : nil
     }
@@ -411,6 +411,8 @@ struct ScanDetail: View {
     @State private var drawing: SavedPlanDrawing?
     @State private var measuredDrawing: SavedPlanDrawing?
     @State private var selectedLevel = 0
+    @State private var measuringStairs = false
+    @State private var selectedStair: UUID?
 
     private var showingEdits: Bool { edits?.hasEdits == true && planVersion == .current }
     private var displayedPlan: FloorPlan? { drawing?.plan }
@@ -560,6 +562,14 @@ struct ScanDetail: View {
             else if !hasPhotoModel && mode == .photo { mode = SavedFloorMaps.hasStoredPlan(for: scan) ? .plan : .room }
         }
         .sheet(item: $rawExport) { archive in ScanArchiveShare(archive: archive) }
+        .sheet(isPresented: $measuringStairs) {
+            StairStepInspector(levelTitle: levelPage?.title, symbols: levelPage?.stairs ?? [],
+                               measuredStairs: measuredDrawing?.evidence?.links.map(\.stair) ?? [],
+                               raw: scan.hasRecording ? scan.rawURL : nil,
+                               registration: floorMaps.registrationSnapshot,
+                               capturedWithSeparateAlignment: planVersion == .captured && floorMaps.alignment != nil,
+                               selection: $selectedStair)
+        }
         .sheet(item: $measurement) { selected in
             if let measuredDrawing {
                 NavigationStack {
@@ -609,9 +619,13 @@ struct ScanDetail: View {
                 if case .checking = floorMaps.walls { ProgressView("Loading floor plan…") }
                 else if let plan = visiblePlan, let drawing {
                     FloorDrawing(plan: plan, showFurniture: showFurniture, rescanWallIDs: Set(drawing.flags.keys),
-                                 stairs: levelPage?.stairs ?? [], mapFrame: levelPage?.frame) { id in
-                        measurement = DimensionFeature.choices(in: measuredDrawing?.plan).first { $0.id == id }
-                    }
+                                 stairs: levelPage?.stairs ?? [], mapFrame: levelPage?.frame,
+                                 onSelectMeasurement: { id in
+                                     measurement = DimensionFeature.choices(in: measuredDrawing?.plan).first { $0.id == id }
+                                 }, onSelectStair: { id in
+                                     selectedStair = id
+                                     measuringStairs = true
+                                 })
                 } else {
                     ContentUnavailableView("Floor plan unavailable", systemImage: "ruler",
                                            description: Text(floorMaps.issue ?? "No measured floor or wall geometry was saved."))
@@ -622,6 +636,13 @@ struct ScanDetail: View {
         }.frame(maxWidth: .infinity).frame(height: mode == .room ? nil : 385).clipShape(.rect(cornerRadius: 12))
         if mode == .photo || (mode == .room && visiblePlan != nil) {
             Button("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") { expandedModel = true }
+        }
+        if mode != .photo, visiblePlan != nil {
+            Button("Measure stair treads and risers", systemImage: "stairs") {
+                let symbols = levelPage?.stairs ?? []
+                selectedStair = symbols.count == 1 ? symbols[0].id : nil
+                measuringStairs = true
+            }
         }
     }
 
